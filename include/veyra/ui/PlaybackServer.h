@@ -23,18 +23,22 @@ enum class ControlAction {
     Screenshot, RecordStart, RecordStop, ReplaySave,
     PresetSelect, PresetNext, PresetPrev,
     FgSet, FgMultiplierSet, FgMultiplierNext,
-    SrSet, NrSet, CompareSet, CompareToggle
+    SrSet, NrSet, CompareSet, CompareToggle,
+    FgBackendSet, FgQualitySet, ContentRateSet, SrQualitySet, NrLayerSet
 };
 struct ControlCommand {
     ControlAction action = ControlAction::Screenshot;
-    int index = -1;        // PresetSelect by index; -1 selects by name
-    QString name;          // PresetSelect by name
+    int index = -1;        // PresetSelect by index; -1 selects by name. NrLayerSet: chain node index
+    QString name;          // PresetSelect by name, FgBackendSet backend
     bool enabled = false;  // FgSet, SrSet, NrSet
-    int value = 0;         // FgMultiplierSet multiplier, CompareSet mode
+    int value = 0;         // FgMultiplierSet multiplier, CompareSet mode, FG/SR quality, content rate
+    QString key;           // NrLayerSet: intensity, tone, structure or skin
+    double number = 0;     // NrLayerSet value
 };
 struct ControlReply {
     CaptureControlResult result = CaptureControlResult::Unavailable;
     QString message;       // what the application told the user, if anything
+    QJsonObject settings;  // the settings in effect afterwards (detail setting routes only)
 };
 
 // Local HTTP endpoint the browser extension talks to.
@@ -64,8 +68,9 @@ public:
     // Capture routes only (screenshot, record, replay); the other control routes answer 404.
     void setControlHandlers(ControlHandler control, StateHandler state);
     // Every control route. `presets` answers GET /control/presets, `metrics` GET /control/metrics
-    // (404 without a handler).
-    void setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics = {});
+    // and `settings` GET /control/settings (404 without a handler).
+    void setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics = {},
+                            StateHandler settings = {});
     bool setControlEnabled(bool enabled);
     bool controlAvailable() const { return server_.isListening() && command_ && state_; }
     bool controlEnabled() const { return !controlToken_.isEmpty(); }
@@ -88,6 +93,7 @@ private:
     StateHandler state_;
     ListHandler presets_;
     StateHandler metrics_;
+    StateHandler settings_;
     bool captureOnly_ = false;
     QByteArray controlToken_;
     quint64 controlGeneration_ = 0;

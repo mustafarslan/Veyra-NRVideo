@@ -1921,6 +1921,7 @@ private:
     ControlReply dispatchControlCommand(const ControlCommand& command);
     QJsonObject localControlPresets() const;
     QJsonObject localControlMetrics() const;
+    QJsonObject localControlSettings() const;
     // The preset the live chain matches, or empty (currentPresetName() then says 自定义).
     QString matchedPresetName() const;
     // control.json ({endpoint, token, pid, started}) in the data directory while

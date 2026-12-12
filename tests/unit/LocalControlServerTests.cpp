@@ -27,16 +27,18 @@ int main(int argc, char** argv) {
     QList<ControlCommand> commands;
     CaptureControlResult next = CaptureControlResult::Accepted;
     QString nextMessage;
-    int stateReads = 0, presetReads = 0, metricReads = 0;
+    QJsonObject nextSettings;
+    int stateReads = 0, presetReads = 0, metricReads = 0, settingReads = 0;
     PlaybackServer server([](const QString&) {});
     if (!server.listen(0)) return 1;
     server.setCommandHandlers([&](const ControlCommand& command) {
         commands.append(command);
-        return ControlReply{next, nextMessage};
+        return ControlReply{next, nextMessage, nextSettings};
     }, [&] { ++stateReads; return QJsonObject{{"recording", false}, {"fgMultiplier", 2}}; },
        [&] { ++presetReads; return QJsonObject{{"current", "A"}, {"mode", "list"},
                                                 {"items", QJsonArray{QJsonObject{{"index", 0}, {"name", "A"}}}}}; },
-       [&] { ++metricReads; return QJsonObject{{"running", false}, {"gpu", QJsonValue()}}; });
+       [&] { ++metricReads; return QJsonObject{{"running", false}, {"gpu", QJsonValue()}}; },
+       [&] { ++settingReads; return QJsonObject{{"contentRate", 6}}; });
 
     const QByteArray host = "127.0.0.1:" + QByteArray::number(server.serverPort());
     const auto request = [&](const QByteArray& bytes) {
@@ -64,6 +66,7 @@ int main(int argc, char** argv) {
     check(status(call("POST", "/control/preset/next"), 404) && commands.isEmpty(), "disabled: new routes are not found");
     check(status(call("GET", "/control/presets"), 404) && presetReads == 0, "disabled: presets are not found");
     check(status(call("GET", "/control/metrics"), 404) && metricReads == 0, "disabled: metrics are not found");
+    check(status(call("GET", "/control/settings"), 404) && settingReads == 0, "disabled: settings are not found");
     check(server.setControlEnabled(true), "enable");
     check(status(call("POST", "/control/preset/next"), 403) && commands.isEmpty(), "no token: refused");
     bearer = "Authorization: Bearer wrong\r\n";
@@ -76,11 +79,12 @@ int main(int argc, char** argv) {
         const auto valid = bearer;
         bearer = "Authorization: Bearer wrong\r\n";
         check(status(call("GET", "/control/metrics"), 403) && metricReads == 0, "metrics need the token");
+        check(status(call("GET", "/control/settings"), 403) && settingReads == 0, "settings need the token");
         bearer = valid;
     }
 
     // Every route reaches the handler with its typed parameters.
-    struct Case { QByteArray path, body; ControlAction action; int index; QString name; bool enabled; int value; };
+    struct Case { QByteArray path, body; ControlAction action; int index; QString name; bool enabled; int value; QString key = {}; double number = 0; };
     const QList<Case> cases{
         {"/control/preset", R"({"index":3})", ControlAction::PresetSelect, 3, {}, false, 0},
         {"/control/preset", R"({"name":"  Night gaming "})", ControlAction::PresetSelect, -1, "  Night gaming ", false, 0},
@@ -96,12 +100,23 @@ int main(int argc, char** argv) {
         {"/control/compare", R"({"mode":2})", ControlAction::CompareSet, -1, {}, false, 2},
         {"/control/compare", R"({"mode":0})", ControlAction::CompareSet, -1, {}, false, 0},
         {"/control/compare/toggle", {}, ControlAction::CompareToggle, -1, {}, false, 0},
+        {"/control/fg/backend", R"({"name":"vfg"})", ControlAction::FgBackendSet, -1, "vfg", false, 0},
+        {"/control/fg/quality", R"({"value":0})", ControlAction::FgQualitySet, -1, {}, false, 0},
+        {"/control/fg/quality", R"({"value":5})", ControlAction::FgQualitySet, -1, {}, false, 5},
+        {"/control/content-rate", R"({"value":6})", ControlAction::ContentRateSet, -1, {}, false, 6},
+        {"/control/sr/quality", R"({"value":24})", ControlAction::SrQualitySet, -1, {}, false, 24},
+        {"/control/nr/layer", R"({"index":2,"key":"intensity","value":0.35})", ControlAction::NrLayerSet, 2, {}, false, 0, "intensity", 0.35},
+        {"/control/nr/layer", R"({"index":0,"key":"tone","value":0})", ControlAction::NrLayerSet, 0, {}, false, 0, "tone", 0},
+        {"/control/nr/layer", R"({"index":0,"key":"structure","value":1})", ControlAction::NrLayerSet, 0, {}, false, 0, "structure", 1},
+        {"/control/nr/layer", R"({"index":0,"key":"skin","value":-1})", ControlAction::NrLayerSet, 0, {}, false, 0, "skin", -1},
+        {"/control/nr/layer", R"({"index":0,"key":"skin","value":2})", ControlAction::NrLayerSet, 0, {}, false, 0, "skin", 2},
     };
     for (const auto& c : cases) {
         commands.clear();
         const auto reply = call("POST", c.path, c.body);
         const bool typed = commands.size() == 1 && commands[0].action == c.action && commands[0].index == c.index &&
-                           commands[0].name == c.name && commands[0].enabled == c.enabled && commands[0].value == c.value;
+                           commands[0].name == c.name && commands[0].enabled == c.enabled && commands[0].value == c.value &&
+                           commands[0].key == c.key && commands[0].number == c.number;
         check(status(reply, 202) && reply.contains(R"("result":"accepted")") && typed, ("route " + c.path + " " + c.body).constData());
     }
 
@@ -123,7 +138,22 @@ int main(int argc, char** argv) {
     check(call("POST", "/control/compare/toggle").contains(R"("error":"unavailable")"), "unavailable is 409 with its code");
     next = CaptureControlResult::Busy; nextMessage.clear();
     check(status(call("POST", "/control/preset/next"), 409) && call("POST", "/control/preset/next").contains(R"("error":"busy")"), "busy is 409");
+    // The detail routes add the settings in effect; a reply without them is as it always was.
+    nextSettings = {{"contentRate", 1}};
     next = CaptureControlResult::Accepted;
+    reply = call("POST", "/control/content-rate", R"({"value":3})");
+    check(status(reply, 202) && reply.contains(R"("settings":{"contentRate":1})"), "an accepted setting replies with the settings in effect");
+    next = CaptureControlResult::Unchanged;
+    reply = call("POST", "/control/content-rate", R"({"value":1})");
+    check(status(reply, 200) && reply.contains(R"("settings":{"contentRate":1})"), "an unchanged setting replies with the settings in effect");
+    next = CaptureControlResult::Refused; nextMessage = "no";
+    reply = call("POST", "/control/content-rate", R"({"value":2})");
+    check(status(reply, 409) && reply.contains(R"("error":"refused")") && reply.contains(R"("settings":{"contentRate":1})"),
+          "a refused setting replies with the settings in effect");
+    nextSettings = {}; nextMessage.clear();
+    next = CaptureControlResult::Accepted;
+    check(call("POST", "/control/fg", R"({"enabled":true})").endsWith("\r\n\r\n{\"ok\":true,\"result\":\"accepted\"}"),
+          "the replies of the earlier routes are unchanged");
     reply = call("POST", "/control/screenshot");
     check(status(reply, 202) && reply.contains(R"({"ok":true,"result":"accepted"})"), "capture route through the command handler keeps its reply");
     check(commands.last().action == ControlAction::Screenshot, "capture route dispatches as a typed command");
@@ -157,6 +187,40 @@ int main(int argc, char** argv) {
         {"/control/compare", R"({"mode":true})"},
         {"/control/preset/next", R"({"step":2})"},
         {"/control/compare/toggle", R"({"mode":1})"},
+        {"/control/fg/backend", R"({"name":""})"},
+        {"/control/fg/backend", R"({"name":4})"},
+        {"/control/fg/backend", R"({"name":"vfg","value":1})"},
+        {"/control/fg/backend", R"({"index":0})"},
+        {"/control/fg/quality", R"({"value":-1})"},
+        {"/control/fg/quality", R"({"value":6})"},
+        {"/control/fg/quality", R"({"value":1.5})"},
+        {"/control/fg/quality", R"({"value":"2"})"},
+        {"/control/fg/quality", R"({"value":2,"extra":1})"},
+        {"/control/content-rate", R"({"value":7})"},
+        {"/control/content-rate", R"({"value":-1})"},
+        {"/control/content-rate", R"({"value":null})"},
+        {"/control/content-rate", R"({"rate":1})"},
+        {"/control/sr/quality", R"({"value":-1})"},
+        {"/control/sr/quality", R"({"value":true})"},
+        {"/control/sr/quality", R"({"quality":2})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity"})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":1,"extra":1})"},
+        {"/control/nr/layer", R"({"index":-1,"key":"intensity","value":1})"},
+        {"/control/nr/layer", R"({"index":0.5,"key":"intensity","value":1})"},
+        {"/control/nr/layer", R"({"index":0,"key":"runtime","value":1})"},
+        {"/control/nr/layer", R"({"index":0,"key":"Intensity","value":1})"},
+        {"/control/nr/layer", R"({"index":0,"key":1,"value":1})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":"1"})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":true})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":NaN})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":Infinity})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":1e999})"},
+        {"/control/nr/layer", R"({"index":0,"key":"intensity","value":1.01})"},
+        {"/control/nr/layer", R"({"index":0,"key":"tone","value":-0.01})"},
+        {"/control/nr/layer", R"({"index":0,"key":"structure","value":-1})"},
+        {"/control/nr/layer", R"({"index":0,"key":"skin","value":-0.5})"},
+        {"/control/nr/layer", R"({"index":0,"key":"skin","value":-2})"},
+        {"/control/nr/layer", R"({"index":0,"key":"skin","value":2.01})"},
     };
     for (const auto& [path, body] : invalid)
         check(status(call("POST", path, body), 400), ("schema rejects " + path + " " + body).constData());
@@ -209,6 +273,18 @@ int main(int argc, char** argv) {
     }
     check(status(call("GET", "/control/metrics", "{}"), 400), "metrics take no body");
     check(status(call("POST", "/control/metrics"), 404), "metrics are read-only");
+
+    // The detailed settings share the state's limiter.
+    {
+        const int before = settingReads;
+        reply = call("GET", "/control/settings");
+        check(status(reply, 200) && reply.contains(R"("contentRate":6)") && reply.contains(R"("ok":true)"), "settings reply");
+        check(status(request("GET /control/settings HTTP/1.1\r\nHost: " + host + "\r\n" + bearer + "Content-Length: 0\r\n\r\n"), 429) &&
+                  settingReads == before + 1,
+              "settings share the 250 ms read limit");
+    }
+    check(status(call("GET", "/control/settings", "{}"), 400), "settings take no body");
+    check(status(call("POST", "/control/settings"), 404), "settings are read-only");
 
     // Writes: one every 300 ms, one in flight.
     {
@@ -274,6 +350,8 @@ int main(int argc, char** argv) {
     check(status(legacyCall("POST", "/control/preset/next"), 404) && legacyCalls == 0, "capture-only handler: new write routes 404");
     check(status(legacyCall("GET", "/control/presets"), 404), "capture-only handler: presets 404");
     check(status(legacyCall("GET", "/control/metrics"), 404), "capture-only handler: metrics 404");
+    check(status(legacyCall("GET", "/control/settings"), 404), "capture-only handler: settings 404");
+    check(status(legacyCall("POST", "/control/fg/quality"), 404) && legacyCalls == 0, "capture-only handler: detail routes 404");
     check(status(legacyCall("POST", "/control/screenshot"), 202) && legacyCalls == 1, "capture-only handler: capture routes work");
 
     std::cout << checks << " checks, " << failed << " failures\n";

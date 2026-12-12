@@ -17,6 +17,7 @@
 #include <QRandomGenerator>
 
 #include <aclapi.h>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -32,6 +33,23 @@ QString onOff(bool on) { return on ? QmlPlayerBridge::tr("已开启") : QmlPlaye
 
 std::filesystem::path controlFile(const std::filesystem::path& dataDir) { return dataDir / L"control.json"; }
 constexpr DWORD controlFileLimit = 4096;
+
+// The NR layer value behind a key of /control/nr/layer, or nullptr.
+float engine::NrSettings::* nrValue(const QString& key) {
+    if (key == QLatin1String("intensity")) return &engine::NrSettings::intensity;
+    if (key == QLatin1String("tone")) return &engine::NrSettings::tone;
+    if (key == QLatin1String("structure")) return &engine::NrSettings::structure;
+    if (key == QLatin1String("skin")) return &engine::NrSettings::skin;
+    return nullptr;
+}
+// A residual layer runs no model, so the interface hides the model's controls.
+bool hasNrValues(const engine::ChainNode& node) { return node.type == engine::EffectType::NrEnhance && !node.nr.residualStack; }
+// 0.35f as 0.35, not 0.3499999940395355.
+double shortNumber(float value) { return std::round(double(value) * 1e6) / 1e6; }
+
+bool srLevelOffered(int value) {
+    return value >= 0 && engine::validVideoSrQuality(unsigned(value)) && int(engine::currentVideoSrQuality(unsigned(value))) == value;
+}
 
 // The TOKEN_USER of this process: the user's SID, whether or not it runs elevated.
 std::vector<unsigned char> tokenUser() {
@@ -219,6 +237,20 @@ ControlReply QmlPlayerBridge::dispatchControlCommand(const ControlCommand& comma
         return ControlReply{result, refusal && !errorMessage.isEmpty() ? errorMessage : message};
     };
     auto& chain = impl_->chain;
+    // The detail routes: most setters return nothing, so the value tells whether one
+    // was accepted. The reply carries every setting, because one can move another (a
+    // backend lowers the multiplier, a content rate turns smooth FG off).
+    const auto setDetail = [&](const auto& current, const auto& target, const auto& set) {
+        Result result = Result::Unchanged;
+        if (current() != target) {
+            set();
+            result = current() == target ? Result::Accepted : Result::Refused;
+            if (result == Result::Refused && errorMessage.isEmpty() && message.isEmpty()) message = tr("引擎未接受设置，已保留原状态");
+        }
+        auto reply = finish(result);
+        reply.settings = localControlSettings();
+        return reply;
+    };
     switch (command.action) {
     case ControlAction::PresetSelect: {
         const auto& entries = impl_->facade.presets().entries();
@@ -295,6 +327,39 @@ ControlReply QmlPlayerBridge::dispatchControlCommand(const ControlCommand& comma
     }
     case ControlAction::CompareToggle:
         return finish(toggleCompare() ? Result::Accepted : Result::Refused);
+    case ControlAction::FgBackendSet: {
+        const auto choices = fgBackendChoices();
+        if (std::none_of(choices.begin(), choices.end(), [&](const QVariant& c) { return c.toMap().value("id").toString() == command.name; })) {
+            message = tr("未知补帧后端");
+            return finish(Result::Invalid);
+        }
+        return setDetail([&] { return fgBackendName(); }, command.name, [&] {
+            // The setter would start a download; that stays a decision made in the interface.
+            if (effectCapabilities().value(command.name).toMap().value("downloadable").toBool())
+                emit notice(tr("当前包缺少此功能的运行组件"), true);
+            else
+                setFgBackendName(command.name);
+        });
+    }
+    case ControlAction::FgQualitySet:
+        return setDetail([&] { return vfgQuality(); }, command.value, [&] { setVfgQuality(command.value); });
+    case ControlAction::ContentRateSet:
+        // 2, 3 and 4 are retired and mean automatic, as in the setter.
+        return setDetail([&] { return contentRate(); }, int(engine::currentContentRate(engine::ContentRate(command.value))),
+                         [&] { setContentRate(command.value); });
+    case ControlAction::SrQualitySet:
+        if (!srLevelOffered(command.value)) return finish(Result::Invalid);
+        return setDetail([&] { return int(engine::currentVideoSrQuality(settings().videoSrQuality)); }, command.value,
+                         [&] { setVideoSrQuality(command.value); });
+    case ControlAction::NrLayerSet: {
+        const auto value = nrValue(command.key);
+        if (!value || command.index < 0 || uint32_t(command.index) >= chain.nodeCount || !hasNrValues(chain.nodes[size_t(command.index)])) {
+            message = tr("未添加 NR 层");
+            return finish(Result::Invalid);
+        }
+        return setDetail([&] { return chain.nodes[size_t(command.index)].nr.model.*value; }, float(command.number),
+                         [&] { setNrLayerParameter(command.index, command.key, command.number); });
+    }
     default:
         return finish(Result::Unavailable);
     }
@@ -339,6 +404,50 @@ QJsonObject QmlPlayerBridge::localControlMetrics() const {
     metrics.insert("captureDropped", captureDropped());
     metrics.insert("sampledAtMs", QDateTime::currentMSecsSinceEpoch());
     return metrics;
+}
+
+QJsonArray multiplierNumbers(const QVariantList& choices) {
+    QJsonArray numbers;
+    for (const auto& choice : choices) numbers.append(choice.toMap().value("id").toInt());
+    return numbers;
+}
+
+// The settings the detail routes change, what each can be set to on this computer,
+// and the few read-only ones a tool needs to judge a result.
+QJsonObject QmlPlayerBridge::localControlSettings() const {
+    const auto caps = effectCapabilities();
+    const auto s = settings();
+    QJsonArray backends, levels, layers;
+    for (const auto& choice : fgBackendChoices()) {
+        const auto name = choice.toMap().value("id").toString();
+        const auto cap = caps.value(name).toMap();
+        backends.append(QJsonObject{{"name", name}, {"available", cap.value("available").toBool()},
+                                    {"downloadable", cap.value("downloadable").toBool()}, {"reason", cap.value("reason").toString()}});
+    }
+    for (int value = 0; value <= int(engine::kVideoSrFsr4); ++value) {
+        if (!srLevelOffered(value)) continue;
+        const auto cap = caps.value("sr" + QString::number(value)).toMap();
+        levels.append(QJsonObject{{"value", value}, {"available", cap.value("available").toBool()}, {"reason", cap.value("reason").toString()}});
+    }
+    const auto& chain = impl_->chain;
+    for (uint32_t i = 0; i < chain.nodeCount; ++i) {
+        const auto& node = chain.nodes[i];
+        if (!hasNrValues(node)) continue;
+        QJsonObject layer{{"index", int(i)}, {"enabled", node.enabled}};
+        for (const auto* key : {"intensity", "tone", "structure", "skin"})
+            layer.insert(QLatin1String(key), shortNumber(node.nr.model.*nrValue(QLatin1String(key))));
+        layers.append(layer);
+    }
+    return {{"fg", QJsonObject{{"enabled", fgEnabled()}, {"multiplier", fgMultiplier()},
+                               {"multiplierChoices", multiplierNumbers(fgMultiplierChoices())}, {"backend", fgBackendName()},
+                               {"quality", vfgQuality()}, {"backends", backends}}},
+            {"contentRate", contentRate()},
+            {"sr", QJsonObject{{"enabled", srEnabled()}, {"quality", int(engine::currentVideoSrQuality(s.videoSrQuality))}, {"levels", levels}}},
+            {"nr", QJsonObject{{"enabled", nrAnyEnabled()}, {"layers", layers}}},
+            {"vfgAutoRegulate", s.vfgAutoRegulate},
+            {"fgSmooth", s.fgSmooth},
+            {"nodeMode", chain.mode == engine::ChainMode::Node},
+            {"recording", QJsonObject{{"fpsLimit", recordingFpsLimit()}, {"overlays", recordingOptions().includeOverlays}}}};
 }
 
 void QmlPlayerBridge::syncLocalControlFile() {

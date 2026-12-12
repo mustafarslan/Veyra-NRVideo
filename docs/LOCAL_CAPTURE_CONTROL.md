@@ -29,13 +29,14 @@
 
 ## 接口
 
-写操作：没有参数的路由使用空请求体，或以 `Content-Type: application/json` 发送 `{}`；有参数的路由发送 JSON 对象。每个 `POST` 都需要 `Content-Length` 请求头（空请求体为 `Content-Length: 0`），否则返回 `411`。参数严格校验：多余字段、类型错误、小数一律 `400`。请求体上限：录制和截图路由 128 字节，其他路由 512 字节（按 UTF-8 字节计算；中文预设名约 160 字以内）。
+写操作：没有参数的路由使用空请求体，或以 `Content-Type: application/json` 发送 `{}`；有参数的路由发送 JSON 对象。每个 `POST` 都需要 `Content-Length` 请求头（空请求体为 `Content-Length: 0`），否则返回 `411`。参数严格校验：多余字段、类型错误、应为整数处的小数一律 `400`。请求体上限：录制和截图路由 128 字节，其他路由 512 字节（按 UTF-8 字节计算；中文预设名约 160 字以内）。
 
 | 方法 | 路径 | 请求体 | 动作 |
 |---|---|---|---|
 | `GET` | `/control/state` | 无 | 查看状态（见下文） |
 | `GET` | `/control/presets` | 无 | 当前模式（列表/节点）的预设 |
 | `GET` | `/control/metrics` | 无 | 性能计数（见下文） |
+| `GET` | `/control/settings` | 无 | 补帧、超分、NR 的详细设置与可用项（见下文） |
 | `POST` | `/control/screenshot` | 空 | 按现有截图设置保存当前画面 |
 | `POST` | `/control/record/start` | 空 | 按现有录制设置开始录制 |
 | `POST` | `/control/record/stop` | 空 | 停止录制并交给录制器收尾 |
@@ -49,6 +50,11 @@
 | `POST` | `/control/nr` | `{"enabled":true\|false}` | NR 总开关（同快捷键）：`false` 关闭所有 NR 层；`true` 恢复本次运行中总开关上次关闭的层，没有记录或层数已变化时开启所有 NR 层；任一层已开启时返回 `unchanged` |
 | `POST` | `/control/compare` | `{"mode":0\|1\|2}` | 对比：0 关闭，1 只看原画，2 分屏 |
 | `POST` | `/control/compare/toggle` | 空 | 对比开（上次的模式）/关 |
+| `POST` | `/control/fg/backend` | `{"name":"vfg"}` | 补帧后端，名称见 `fg.backends`。需要先下载的后端（`downloadable`）返回 `409`，不会开始下载：请在界面中下载 |
+| `POST` | `/control/fg/quality` | `{"value":0..5}` | VFG 质量：0 低、1 中、2 高、3 高+中、4 高+低、5 中+低（AMD 显卡仅 1 和 2） |
+| `POST` | `/control/content-rate` | `{"value":0..6}` | 去除重复帧：0 关闭、1 自动、5 为 60→30（兼容自动去重）、6 为 60→30；旧值 2～4 按 1 处理 |
+| `POST` | `/control/sr/quality` | `{"value":n}` | 超分算法与档位，取值见 `sr.levels` |
+| `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | NR 层参数：`intensity`、`tone`、`structure` 为 0～1，`skin` 为 -1（自动）或 0～2；`index` 见 `nr.layers` |
 
 预设：`name` 为保存时的名称，是稳定的选择方式；也可以用界面显示的名称（`label`，例如英文界面的 “Balanced”），前提是当前模式中只有一个预设显示为该名称。名称区分大小写、不去除首尾空格。`index` 是本次运行中预设在库中的位置，增删预设后会变化，只用于临时操作。`GET /control/presets` 返回 `{ok, current, mode, items:[{index, name, label}]}`，`current` 为当前画面匹配的预设名，没有匹配时为 `null`。
 
@@ -92,25 +98,46 @@
 
 累计值属于当前会话，切换来源或重建处理链后可能重新计数：请逐次相减，并忽略变小的情况。
 
+### 详细设置
+
+`GET /control/settings` 只读，返回上面五个设置路由能改的值、本机可选的项，以及几个只读项：
+
+| 字段 | 含义 |
+|---|---|
+| `fg.enabled`、`fg.multiplier`、`fg.multiplierChoices` | 与 `/control/state` 的 `fgEnabled`、`fgMultiplier`、`fgMultiplierChoices` 相同 |
+| `fg.backend`、`fg.quality` | 当前补帧后端；VFG 质量（仅 VFG 使用） |
+| `fg.backends` | 每个后端 `{name, available, downloadable, reason}` |
+| `contentRate` | 去除重复帧 |
+| `sr.enabled`、`sr.quality`、`sr.levels` | 超分开关、当前取值、每个取值 `{value, available, reason}` |
+| `nr.enabled`、`nr.layers` | 任一 NR 层是否开启；每层 `{index, enabled, intensity, tone, structure, skin}`。`index` 是该层在效果链中的位置，增删或移动效果后会变化。低成本残差层没有这些参数，不在其中 |
+| `vfgAutoRegulate`、`fgSmooth`、`nodeMode` | 只读：VFG 自动调控、补帧丝滑、是否节点模式 |
+| `recording.fpsLimit`、`recording.overlays` | 只读：录制帧率上限（0 为不限制）、录制是否包含字幕等叠加内容 |
+
+超分取值：0 DLSS SR；1～4 RTX 视频超分标准（低、中、高、超高）；5 FSR；12～15 1:1 AI 去模糊（低～超高）；16～19 高码率（低～超高）；21、23 强锐化（中、超高）；24 NVIDIA NIS；25 AMD VideoSR；27 Intel XeSS；28 FSR 4 ML（Intel Arc）。
+
+`reason` 是不可用的原因，使用界面语言，可用时为空字符串。
+
+这五个设置路由的 `202`、`200` 和 `409 refused` 返回带有 `settings`：动作之后的全部设置，格式同上。改一项可能带动另一项：切换后端可能降低补帧倍率，切换去除重复帧可能关闭补帧丝滑。
+
 ### 返回值
 
 `202 accepted` 表示软件已接受动作：录制和截图文件随后写入，预设、补帧、超分和 NR 设置随后应用。如果引擎之后无法应用某项设置，Veyra 会恢复之前的设置或关闭该效果。`GET /control/state` 反映的是界面中的设置，而不是引擎的实际运行状态：它通常会随之更新，但并非总是如此（例如叠加多层 NR 时，`nrEnabled` 可能仍为 `true`）。`200 unchanged` 表示已经是该状态。新路由的成功返回可能带 `message`：界面提示的文字，使用界面语言，只供人阅读，不要用程序解析。
 
-录制和截图路由的错误返回与以前完全相同（`capture busy`、`capture unavailable` 等）；`GET /control/presets` 与 `GET /control/state` 相同（带请求体为 `400 unexpected body`，过快为 `429 state rate limit`）。请求本身有效并通过凭据检查后，新增写路由的 `error` 只会是以下代码之一：
+录制和截图路由的错误返回与以前完全相同（`capture busy`、`capture unavailable` 等）；`GET /control/presets` 和 `GET /control/settings` 与 `GET /control/state` 相同（带请求体为 `400 unexpected body`，过快为 `429 state rate limit`）。请求本身有效并通过凭据检查后，新增写路由的 `error` 只会是以下代码之一：
 
 | 状态码 | `error` | 含义 |
 |---|---|---|
 | 400 | `bad_json` | 请求体不是 JSON 对象 |
 | 400 | `missing_parameters` | 需要参数的路由收到空请求体 |
 | 400 | `invalid_parameters` | 参数不符合格式（`message` 说明原因，英文） |
-| 400 | `invalid` | 参数格式正确但当前不可用：没有这个预设、后端不提供该倍率 |
+| 400 | `invalid` | 参数格式正确但当前不可用：没有这个预设、后端不提供该倍率、没有这个后端、超分取值或 NR 层 |
 | 409 | `refused` | 软件当场拒绝（例如补帧未开启、引擎不接受该设置），`message` 为原因 |
 | 409 | `busy`、`unavailable` | 当前忙或不可用 |
 | 413 | `too_large` | 请求体超过 512 字节 |
 | 415 | `unsupported_media_type` | 有请求体但不是 `application/json` |
 | 429 | `rate_limited` | 请求过快 |
 
-所有路由共用：未开启为 `404`，凭据错误或已作废为 `403`，未知路由为 `404`。HTTP 请求本身有问题时（格式错误、缺少 `Content-Length`、超过 64 KiB、超时、连接过多），在进入路由之前就返回 `400`、`411`、`413`、`408` 或 `503`，`error` 为各自的英文说明。读请求（`state` 和 `presets` 共用，`metrics` 单独计算）至少间隔 250 毫秒，写请求至少间隔 300 毫秒，且同一时间只处理一个写请求。
+所有路由共用：未开启为 `404`，凭据错误或已作废为 `403`，未知路由为 `404`。HTTP 请求本身有问题时（格式错误、缺少 `Content-Length`、超过 64 KiB、超时、连接过多），在进入路由之前就返回 `400`、`411`、`413`、`408` 或 `503`，`error` 为各自的英文说明。读请求（`state`、`presets` 和 `settings` 共用，`metrics` 单独计算）至少间隔 250 毫秒，写请求至少间隔 300 毫秒，且同一时间只处理一个写请求。
 
 录制和截图接口沿用了 Arucious 提议的本机录制控制入口。 [PR #356](https://github.com/Likely7/Veyra-NRVideo/pull/356)
 
@@ -147,13 +174,14 @@ While local control is on, Veyra writes `control.json` to its data directory (`r
 
 ## Routes
 
-Writes: routes without parameters take an empty body or `{}` with `Content-Type: application/json`. Every `POST` needs a `Content-Length` header (`Content-Length: 0` for an empty body), otherwise the reply is `411`. Routes with parameters take a JSON object, validated strictly: an unknown field, a wrong type or a fraction gets `400`. Body limits are 128 bytes for the capture routes and 512 bytes for the others, counted in UTF-8 bytes (a CJK preset name fits up to about 160 characters).
+Writes: routes without parameters take an empty body or `{}` with `Content-Type: application/json`. Every `POST` needs a `Content-Length` header (`Content-Length: 0` for an empty body), otherwise the reply is `411`. Routes with parameters take a JSON object, validated strictly: an unknown field, a wrong type or a fraction where a whole number belongs gets `400`. Body limits are 128 bytes for the capture routes and 512 bytes for the others, counted in UTF-8 bytes (a CJK preset name fits up to about 160 characters).
 
 | Method | Path | Body | Action |
 |---|---|---|---|
 | `GET` | `/control/state` | none | State (below) |
 | `GET` | `/control/presets` | none | Presets of the current mode (list or node) |
 | `GET` | `/control/metrics` | none | Performance counters (below) |
+| `GET` | `/control/settings` | none | Detailed FG, SR and NR settings and what is available (below) |
 | `POST` | `/control/screenshot` | empty | Save a screenshot with the current screenshot settings |
 | `POST` | `/control/record/start` | empty | Start recording with the current recording settings |
 | `POST` | `/control/record/stop` | empty | Stop recording; the recorder finishes the file |
@@ -167,6 +195,11 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 | `POST` | `/control/nr` | `{"enabled":true\|false}` | NR master switch, as the hotkey: `false` turns every NR layer off; `true` brings back the layers the switch last turned off in this run, or turns every NR layer on if none are remembered or the number of layers has changed; `unchanged` when any layer is already on |
 | `POST` | `/control/compare` | `{"mode":0\|1\|2}` | Compare: 0 off, 1 original only, 2 split |
 | `POST` | `/control/compare/toggle` | empty | Compare on (last mode) or off |
+| `POST` | `/control/fg/backend` | `{"name":"vfg"}` | FG backend, one of the names in `fg.backends`. One that has to be downloaded first (`downloadable`) gets `409` and no download starts: download it in the interface |
+| `POST` | `/control/fg/quality` | `{"value":0..5}` | VFG quality: 0 low, 1 medium, 2 high, 3 high+medium, 4 high+low, 5 medium+low (AMD cards: only 1 and 2) |
+| `POST` | `/control/content-rate` | `{"value":0..6}` | Duplicate frame removal: 0 off, 1 automatic, 5 60→30 (works with automatic removal), 6 60→30; the retired values 2 to 4 mean 1 |
+| `POST` | `/control/sr/quality` | `{"value":n}` | SR algorithm and tier, one of the values in `sr.levels` |
+| `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | One value of an NR layer: `intensity`, `tone` and `structure` take 0 to 1, `skin` takes -1 (automatic) or 0 to 2; `index` is from `nr.layers` |
 
 **Presets.**
 - `name` is the name as saved, and it is the stable selector.
@@ -215,18 +248,39 @@ The preset, FG, SR and NR fields are the current settings, which may still be be
 
 Totals belong to the current session and can restart when the source changes or the chain is rebuilt: subtract sample by sample and ignore a step backwards.
 
+### Detailed settings
+
+`GET /control/settings` is read-only. It returns the values the last five routes above change, what can be chosen on this computer, and a few read-only values:
+
+| Field | Meaning |
+|---|---|
+| `fg.enabled`, `fg.multiplier`, `fg.multiplierChoices` | As `fgEnabled`, `fgMultiplier` and `fgMultiplierChoices` in `/control/state` |
+| `fg.backend`, `fg.quality` | Current FG backend; VFG quality (used by VFG only) |
+| `fg.backends` | Each backend as `{name, available, downloadable, reason}` |
+| `contentRate` | Duplicate frame removal |
+| `sr.enabled`, `sr.quality`, `sr.levels` | SR on or off, its current value, and each value as `{value, available, reason}` |
+| `nr.enabled`, `nr.layers` | Any NR layer on; each layer as `{index, enabled, intensity, tone, structure, skin}`. `index` is the layer's position in the effect chain and shifts when effects are added, removed or moved. Low-cost residual layers have none of these values and are left out |
+| `vfgAutoRegulate`, `fgSmooth`, `nodeMode` | Read-only: VFG auto regulation, smooth FG, node mode |
+| `recording.fpsLimit`, `recording.overlays` | Read-only: recording frame rate limit (0: none); whether recordings include subtitles and other overlays |
+
+SR values: 0 DLSS SR; 1 to 4 RTX Video SR standard (low, medium, high, ultra); 5 FSR; 12 to 15 1:1 AI deblur (low to ultra); 16 to 19 high bitrate (low to ultra); 21 and 23 streaming (medium, ultra); 24 NVIDIA NIS; 25 AMD VideoSR; 27 Intel XeSS; 28 FSR 4 ML (Intel Arc).
+
+`reason` says why something is not available, in the interface language, and is empty when it is.
+
+The `202`, `200` and `409 refused` replies of these five routes carry `settings`: all the settings after the action, in the same format. One change can move another: a new backend can lower the multiplier, and a new duplicate removal mode can turn smooth FG off.
+
 ### Replies
 
 `202 accepted`: the app took the action. Capture files are written, and preset, FG, SR and NR settings are applied, afterwards. If the engine then cannot apply a setting, Veyra restores the previous one or turns the effect off. `GET /control/state` reports the settings shown in the interface, not what the engine is running: it usually follows, but not always (with several NR layers, for example, `nrEnabled` can stay `true`). `200 unchanged`: it was already so. Replies of the new routes may carry `message`, the text of the in-app notice in the interface language. It is meant for people; don't parse it.
 
-The capture routes keep their original error replies (`capture busy`, `capture unavailable`, …), and `GET /control/presets` answers like `GET /control/state` (`400 unexpected body` for a body, `429 state rate limit` when too fast). Once a request is valid HTTP and has passed the credential check, `error` on the new write routes is one of:
+The capture routes keep their original error replies (`capture busy`, `capture unavailable`, …), and `GET /control/presets` and `GET /control/settings` answer like `GET /control/state` (`400 unexpected body` for a body, `429 state rate limit` when too fast). Once a request is valid HTTP and has passed the credential check, `error` on the new write routes is one of:
 
 | Status | `error` | Meaning |
 |---|---|---|
 | 400 | `bad_json` | The body is not a JSON object |
 | 400 | `missing_parameters` | A route that needs parameters got an empty body |
 | 400 | `invalid_parameters` | The parameters don't fit the route (`message` says why, in English) |
-| 400 | `invalid` | Well-formed but not possible now: no such preset, multiplier not offered |
+| 400 | `invalid` | Well-formed but not possible now: no such preset, backend, SR value or NR layer, multiplier not offered |
 | 409 | `refused` | The app refused at once (FG is off, the engine does not accept the setting…); `message` says why |
 | 409 | `busy`, `unavailable` | Busy or not available now |
 | 413 | `too_large` | Body over 512 bytes |
@@ -236,7 +290,7 @@ The capture routes keep their original error replies (`capture busy`, `capture u
 On every route, control off gives `404`, a wrong or revoked credential gives `403`, and an unknown route gives `404`. A request that is broken at the HTTP level (malformed, no `Content-Length`, over 64 KiB, timed out, too many connections) gets `400`, `411`, `413`, `408` or `503` before any route is looked at, with its own English text in `error`.
 
 Rate limits:
-- reads (`state` and `presets` share one limiter, `metrics` has its own): at least 250 ms apart;
+- reads (`state`, `presets` and `settings` share one limiter, `metrics` has its own): at least 250 ms apart;
 - writes: at least 300 ms apart, and only one write is handled at a time.
 
 The capture routes follow the local recording control entry point proposed by Arucious. [PR #356](https://github.com/Likely7/Veyra-NRVideo/pull/356)

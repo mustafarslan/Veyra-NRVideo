@@ -156,7 +156,8 @@ void QmlPlayerBridge::attachLocalCaptureControl(PlaybackServer& server) {
         return bridge ? bridge->dispatchControlCommand(command) : ControlReply{CaptureControlResult::Unavailable, {}};
     }, [bridge] { return bridge ? bridge->localCaptureControlState() : QJsonObject{}; },
        [bridge] { return bridge ? bridge->localControlPresets() : QJsonObject{}; },
-       [bridge] { return bridge ? bridge->localControlMetrics() : QJsonObject{}; });
+       [bridge] { return bridge ? bridge->localControlMetrics() : QJsonObject{}; },
+       [bridge] { return bridge ? bridge->localControlSettings() : QJsonObject{}; });
     connect(&server, &PlaybackServer::controlChanged, this, &QmlPlayerBridge::localCaptureControlChanged);
     connect(&server, &PlaybackServer::controlChanged, this, &QmlPlayerBridge::syncLocalControlFile);
     // A control.json left by a run that crashed holds a dead token: remove it.
@@ -234,12 +235,10 @@ QJsonObject QmlPlayerBridge::localCaptureControlState() const {
     // rate frames were submitted for presentation, not the display refresh or
     // latency; null while it is not measured.
     const auto preset = matchedPresetName();
-    QJsonArray choices;
-    for (const auto& choice : fgMultiplierChoices()) choices.append(choice.toMap().value("id").toInt());
     state.insert("preset", preset.isEmpty() ? QJsonValue() : QJsonValue(preset));
     state.insert("fgEnabled", fgEnabled());
     state.insert("fgMultiplier", fgMultiplier());
-    state.insert("fgMultiplierChoices", choices);
+    state.insert("fgMultiplierChoices", multiplierNumbers(fgMultiplierChoices()));
     state.insert("srEnabled", srEnabled());
     state.insert("nrEnabled", nrAnyEnabled());
     state.insert("compareMode", compareMode());

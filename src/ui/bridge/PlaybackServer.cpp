@@ -51,7 +51,7 @@ bool validHeaderName(const QByteArray& name) {
 // Each control write route and the only body it accepts. The capture routes keep
 // their original 128-byte limit and replies; the other routes allow 512 bytes
 // (a preset name of up to 256 characters, as long as the UTF-8 body fits).
-enum class Schema { Empty, Preset, Enabled, Multiplier, Mode };
+enum class Schema { Empty, Preset, Enabled, Multiplier, Mode, Backend, FgQuality, ContentRate, SrQuality, NrLayer };
 struct ControlRoute {
     const char* path;
     ControlAction action;
@@ -74,6 +74,11 @@ constexpr ControlRoute controlRoutes[] = {
     {"/control/nr", ControlAction::NrSet, Schema::Enabled, false},
     {"/control/compare", ControlAction::CompareSet, Schema::Mode, false},
     {"/control/compare/toggle", ControlAction::CompareToggle, Schema::Empty, false},
+    {"/control/fg/backend", ControlAction::FgBackendSet, Schema::Backend, false},
+    {"/control/fg/quality", ControlAction::FgQualitySet, Schema::FgQuality, false},
+    {"/control/content-rate", ControlAction::ContentRateSet, Schema::ContentRate, false},
+    {"/control/sr/quality", ControlAction::SrQualitySet, Schema::SrQuality, false},
+    {"/control/nr/layer", ControlAction::NrLayerSet, Schema::NrLayer, false},
 };
 
 // A JSON number that is a whole number in [low, high]; true, "1" and 1.5 are not.
@@ -89,6 +94,11 @@ bool wholeNumber(const QJsonValue& value, int low, int high, int& out) {
 bool onlyKeys(const QJsonObject& object, std::initializer_list<QLatin1String> keys) {
     if (object.size() != qsizetype(keys.size())) return false;
     return std::all_of(keys.begin(), keys.end(), [&](QLatin1String key) { return object.contains(key); });
+}
+
+// {"value":n} alone, a whole number in [low, high].
+bool onlyValue(const QJsonObject& body, int low, int high, int& out) {
+    return onlyKeys(body, {QLatin1String("value")}) && wholeNumber(body.value(QLatin1String("value")), low, high, out);
 }
 
 // Fills the command from the body; returns why the body does not fit the route, or nullptr.
@@ -116,13 +126,35 @@ const char* parseParameters(Schema schema, const QJsonObject& body, ControlComma
         command.enabled = body.value(QLatin1String("enabled")).toBool();
         return nullptr;
     case Schema::Multiplier:
-        if (!onlyKeys(body, {QLatin1String("value")}) || !wholeNumber(body.value(QLatin1String("value")), 1, 16, command.value))
-            return "expected {\"value\":<whole number>}";
-        return nullptr;
+        return onlyValue(body, 1, 16, command.value) ? nullptr : "expected {\"value\":<whole number>}";
     case Schema::Mode:
         if (!onlyKeys(body, {QLatin1String("mode")}) || !wholeNumber(body.value(QLatin1String("mode")), 0, 2, command.value))
             return "expected {\"mode\":0|1|2}";
         return nullptr;
+    case Schema::Backend:
+        command.name = body.value(QLatin1String("name")).toString();
+        return onlyKeys(body, {QLatin1String("name")}) && !command.name.isEmpty() ? nullptr : "expected {\"name\":\"<backend>\"}";
+    case Schema::FgQuality:
+        return onlyValue(body, 0, 5, command.value) ? nullptr : "expected {\"value\":0..5}";
+    case Schema::ContentRate:
+        return onlyValue(body, 0, 6, command.value) ? nullptr : "expected {\"value\":0..6}";
+    case Schema::SrQuality:  // which levels exist is the application's to say
+        return onlyValue(body, 0, 1000, command.value) ? nullptr : "expected {\"value\":<whole number>}";
+    case Schema::NrLayer: {
+        if (!onlyKeys(body, {QLatin1String("index"), QLatin1String("key"), QLatin1String("value")}))
+            return "expected exactly index, key and value";
+        if (!wholeNumber(body.value(QLatin1String("index")), 0, 100000, command.index)) return "index must be a whole number";
+        command.key = body.value(QLatin1String("key")).toString();
+        const bool skin = command.key == QLatin1String("skin");
+        if (!skin && command.key != QLatin1String("intensity") && command.key != QLatin1String("tone") && command.key != QLatin1String("structure"))
+            return "key must be intensity, tone, structure or skin";
+        const auto value = body.value(QLatin1String("value"));
+        command.number = value.toDouble();
+        const bool inRange = command.number >= 0 && command.number <= (skin ? 2 : 1);  // false for NaN
+        if (!value.isDouble() || !(inRange || (skin && command.number == -1)))
+            return skin ? "value must be -1 or 0..2" : "value must be 0..1";
+        return nullptr;
+    }
     }
     return "invalid parameters";
 }
@@ -130,9 +162,10 @@ const char* parseParameters(Schema schema, const QJsonObject& body, ControlComma
 // Replies of the routes added after the capture routes: `error` is one of a closed
 // set of codes (docs/LOCAL_CAPTURE_CONTROL.md); `message` is for people only.
 constexpr qsizetype messageLimit = 512;
-QByteArray errorBody(const char* error, const QString& message = {}) {
+QByteArray errorBody(const char* error, const QString& message = {}, const QJsonObject& settings = {}) {
     QJsonObject body{{"ok", false}, {"error", QString::fromLatin1(error)}};
     if (!message.isEmpty()) body.insert("message", message.left(messageLimit));
+    if (!settings.isEmpty()) body.insert("settings", settings);
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 }
@@ -158,16 +191,19 @@ void PlaybackServer::setControlHandlers(ControlHandler control, StateHandler sta
     state_ = std::move(state);
     presets_ = nullptr;
     metrics_ = nullptr;
+    settings_ = nullptr;
     captureOnly_ = true;
     emit controlChanged();
 }
 
-void PlaybackServer::setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics) {
+void PlaybackServer::setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics,
+                                        StateHandler settings) {
     setControlEnabled(false);
     command_ = std::move(command);
     state_ = std::move(state);
     presets_ = std::move(presets);
     metrics_ = std::move(metrics);
+    settings_ = std::move(settings);
     captureOnly_ = false;
     emit controlChanged();
 }
@@ -277,11 +313,12 @@ void PlaybackServer::handleControl(QTcpSocket* socket, const QByteArray& method,
         return;
     }
 
-    // Reads: the state, and the presets of the current mode, with one limiter for both.
+    // Reads: the state, the presets of the current mode and the detailed settings, with one limiter.
     // The metrics have their own, so sampling them never blocks the state.
     const bool presetsRead = path == "/control/presets" && !captureOnly_ && presets_;
     const bool metricsRead = path == "/control/metrics" && !captureOnly_ && metrics_;
-    if (method == "GET" && (path == "/control/state" || presetsRead || metricsRead)) {
+    const bool settingsRead = path == "/control/settings" && !captureOnly_ && settings_;
+    if (method == "GET" && (path == "/control/state" || presetsRead || metricsRead || settingsRead)) {
         if (!body.isEmpty()) { respond(socket, 400, R"({"ok":false,"error":"unexpected body"})"); return; }
         auto& lastRead = metricsRead ? lastMetricsRead_ : lastControlRead_;
         if (lastRead.isValid() && lastRead.elapsed() < 250) {
@@ -289,7 +326,7 @@ void PlaybackServer::handleControl(QTcpSocket* socket, const QByteArray& method,
             return;
         }
         lastRead.start();
-        auto state = metricsRead ? metrics_() : presetsRead ? presets_() : state_();
+        auto state = metricsRead ? metrics_() : settingsRead ? settings_() : presetsRead ? presets_() : state_();
         state.insert("ok", true);
         respond(socket, 200, QJsonDocument(state).toJson(QJsonDocument::Compact));
         return;
@@ -369,12 +406,13 @@ void PlaybackServer::handleControl(QTcpSocket* socket, const QByteArray& method,
                 status = accepted ? 202 : 200;
                 QJsonObject object{{"ok", true}, {"result", accepted ? "accepted" : "unchanged"}};
                 if (!outcome.message.isEmpty()) object.insert("message", outcome.message.left(messageLimit));
+                if (!outcome.settings.isEmpty()) object.insert("settings", outcome.settings);
                 answer = QJsonDocument(object).toJson(QJsonDocument::Compact);
                 break;
             }
             case CaptureControlResult::Busy: answer = errorBody("busy", outcome.message); break;
             case CaptureControlResult::Unavailable: answer = errorBody("unavailable", outcome.message); break;
-            case CaptureControlResult::Refused: answer = errorBody("refused", outcome.message); break;
+            case CaptureControlResult::Refused: answer = errorBody("refused", outcome.message, outcome.settings); break;
             case CaptureControlResult::Invalid: status = 400; answer = errorBody("invalid", outcome.message); break;
             }
         }

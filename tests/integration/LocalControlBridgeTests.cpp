@@ -4,6 +4,9 @@
 // and when stale) and the start-up preference. HTTP framing and schema are
 // covered by veyra_local_control_server_tests.
 // usage: veyra_local_control_bridge_tests <absolute scratch dir that does not exist>
+// The program runs itself once more from a copy in the scratch directory, beside
+// empty files named like the FG and SR runtimes: availability looks only at their
+// presence, so backend and SR changes can be accepted there. Nothing is loaded.
 #include "../../src/ui/QmlPlayerBridge_p.h"
 #include "veyra/ui/PlaybackServer.h"
 
@@ -14,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QTcpSocket>
 #include <QTimer>
@@ -107,6 +111,11 @@ struct LocalControlBridgeTest {
                             const QString& name = {}) {
         ControlCommand c;
         c.action = action; c.value = value; c.enabled = enabled; c.index = index; c.name = name;
+        return b.dispatchControlCommand(c);
+    }
+    static ControlReply setNr(QmlPlayerBridge& b, int index, const char* key, double number) {
+        ControlCommand c;
+        c.action = ControlAction::NrLayerSet; c.index = index; c.key = QString::fromLatin1(key); c.number = number;
         return b.dispatchControlCommand(c);
     }
     static void allOff(QmlPlayerBridge& bridge) {
@@ -283,6 +292,164 @@ struct LocalControlBridgeTest {
         bridge.setCompareMode(0);
     }
 
+    static QJsonObject listed(const QJsonArray& items, const char* key, const QJsonValue& value) {
+        for (const auto& item : items)
+            if (item.toObject().value(QLatin1String(key)) == value) return item.toObject();
+        return {};
+    }
+    // An NR layer (off) at the front of the chain.
+    static int nrLayer(QmlPlayerBridge& bridge) {
+        auto& s = state(bridge);
+        auto& c = s.chain;
+        for (uint32_t i = 0; i < c.nodeCount; ++i)
+            if (c.nodes[i].type == engine::EffectType::NrEnhance) return int(i);
+        for (uint32_t i = c.nodeCount++; i > 0; --i) c.nodes[i] = c.nodes[i - 1];
+        c.nodes[0] = {};
+        c.nodes[0].type = engine::EffectType::NrEnhance;
+        c.nodes[0].enabled = false;
+        return s.revalidate(true) ? 0 : -1;
+    }
+
+    static void settingsShape(QmlPlayerBridge& bridge) {
+        nrLayer(bridge);
+        const auto all = bridge.localControlSettings();
+        const auto fg = all.value("fg").toObject(), sr = all.value("sr").toObject(), nr = all.value("nr").toObject();
+        const auto recording = all.value("recording").toObject();
+        check(fg.value("enabled").isBool() && fg.value("multiplier").isDouble() && fg.value("multiplierChoices").isArray() &&
+                  fg.value("backend").isString() && fg.value("quality").isDouble() && all.value("contentRate").isDouble() &&
+                  sr.value("enabled").isBool() && sr.value("quality").isDouble() && nr.value("enabled").isBool() &&
+                  all.value("vfgAutoRegulate").isBool() && all.value("fgSmooth").isBool() && all.value("nodeMode").isBool() &&
+                  recording.value("fpsLimit").isDouble() && recording.value("overlays").isBool(),
+              "settings have every documented key with its type");
+        bool rows = fg.value("backends").toArray().size() == 8 && sr.value("levels").toArray().size() > 8;
+        for (const auto& v : fg.value("backends").toArray()) {
+            const auto row = v.toObject();
+            rows &= row.value("name").isString() && row.value("available").isBool() && row.value("downloadable").isBool() && row.value("reason").isString();
+        }
+        for (const auto& v : sr.value("levels").toArray()) {
+            const auto row = v.toObject();
+            rows &= row.value("value").isDouble() && row.value("available").isBool() && row.value("reason").isString();
+        }
+        check(rows, "backends and SR levels have availability and a reason");
+        check(!listed(fg.value("backends").toArray(), "name", fg.value("backend")).isEmpty() &&
+                  !listed(sr.value("levels").toArray(), "value", sr.value("quality")).isEmpty(),
+              "the current backend and SR level are listed");
+        const auto layer = nr.value("layers").toArray().at(0).toObject();
+        check(layer.value("index").isDouble() && layer.value("enabled").isBool() && layer.value("intensity").isDouble() &&
+                  layer.value("tone").isDouble() && layer.value("structure").isDouble() && layer.value("skin").toDouble() == -1,
+              "NR layers have their index and the four keys");
+    }
+
+    static void backends(QmlPlayerBridge& bridge) {
+        auto& s = state(bridge);
+        QSignalSpy anr(&bridge, &QmlPlayerBridge::anrDownloadChanged), rife(&bridge, &QmlPlayerBridge::rifeDownloadChanged);
+        const auto rows = [&] { return bridge.localControlSettings().value("fg").toObject().value("backends").toArray(); };
+        const QString before = bridge.fgBackendName();
+        auto reply = run(bridge, ControlAction::FgBackendSet, 0, false, -1, before);
+        check(reply.result == R::Unchanged && reply.settings.value("fg").toObject().value("backend").toString() == before,
+              "the current backend is unchanged, with the settings in the reply");
+        for (const auto* name : {"amdvfg", "VFG", "none"}) {
+            reply = run(bridge, ControlAction::FgBackendSet, 0, false, -1, QString::fromLatin1(name));
+            check(reply.result == R::Invalid && bridge.fgBackendName() == before, "a name that is not listed is invalid");
+        }
+        bool refused = true;
+        int downloads = 0;
+        for (const auto& v : rows()) {
+            const auto row = v.toObject();
+            if (row.value("available").toBool() || row.value("name").toString() == before) continue;
+            downloads += row.value("downloadable").toBool();
+            reply = run(bridge, ControlAction::FgBackendSet, 0, false, -1, row.value("name").toString());
+            refused &= reply.result == R::Refused && !reply.message.isEmpty() && bridge.fgBackendName() == before &&
+                       (row.value("downloadable").toBool() || reply.message == row.value("reason").toString());
+        }
+        check(refused, "a backend that is not available is refused with the reason and the old one stays");
+        std::printf("  downloadable backends tried: %d\n", downloads);
+        check(!s.anrInstaller && !s.rifeInstaller && anr.isEmpty() && rife.isEmpty(), "a downloadable backend starts no download");
+    }
+
+    static void details(QmlPlayerBridge& bridge) {
+        allOff(bridge);
+        const auto now = [&] { return bridge.localControlSettings(); };
+        auto reply = run(bridge, ControlAction::FgQualitySet, 1);
+        reply = run(bridge, ControlAction::FgQualitySet, 2);  // 1 and 2 exist on every card
+        check(reply.result == R::Accepted && bridge.vfgQuality() == 2 && reply.settings.value("fg").toObject().value("quality").toInt() == 2,
+              "fg quality applies and the reply has it");
+        check(run(bridge, ControlAction::FgQualitySet, 2).result == R::Unchanged, "the same fg quality is unchanged");
+
+        run(bridge, ControlAction::ContentRateSet, 0);
+        reply = run(bridge, ControlAction::ContentRateSet, 6);
+        check(reply.result == R::Accepted && now().value("contentRate").toInt() == 6 && reply.settings == now(), "content rate applies");
+        check(run(bridge, ControlAction::ContentRateSet, 6).result == R::Unchanged, "the same content rate is unchanged");
+        reply = run(bridge, ControlAction::ContentRateSet, 3);
+        check(reply.result == R::Accepted && reply.settings.value("contentRate").toInt() == 1, "a retired content rate becomes automatic");
+        check(run(bridge, ControlAction::ContentRateSet, 4).result == R::Unchanged, "another retired content rate is then unchanged");
+        bridge.setFgSmooth(true);
+        check(now().value("fgSmooth").toBool() && now().value("contentRate").toInt() == 5, "smooth FG is on with 60 to 30");
+        reply = run(bridge, ControlAction::ContentRateSet, 0);
+        check(reply.result == R::Accepted && !reply.settings.value("fgSmooth").toBool(true), "the reply shows that the content rate cleared smooth FG");
+
+        const int level = now().value("sr").toObject().value("quality").toInt();
+        check(run(bridge, ControlAction::SrQualitySet, level).result == R::Unchanged, "the current SR level is unchanged");
+        for (const int gap : {7, 22, 29}) check(run(bridge, ControlAction::SrQualitySet, gap).result == R::Invalid, "an SR level that does not exist is invalid");
+        bool levels = true;
+        for (const auto& v : now().value("sr").toObject().value("levels").toArray()) {
+            const auto row = v.toObject();
+            const int value = row.value("value").toInt(), before = now().value("sr").toObject().value("quality").toInt();
+            if (value == before) continue;
+            reply = run(bridge, ControlAction::SrQualitySet, value);
+            const int after = now().value("sr").toObject().value("quality").toInt();
+            levels &= row.value("available").toBool() ? reply.result == R::Accepted && after == value
+                                                      : reply.result == R::Refused && after == before && reply.message == row.value("reason").toString();
+        }
+        check(levels, "each SR level applies if available, else is refused with the reason and the old one stays");
+
+        const int nr = nrLayer(bridge);
+        const auto layer = [&] { return listed(now().value("nr").toObject().value("layers").toArray(), "index", nr); };
+        for (const auto* key : {"intensity", "tone", "structure", "skin"}) {
+            reply = setNr(bridge, nr, key, 0.35);
+            check(reply.result == R::Accepted && std::abs(layer().value(QLatin1String(key)).toDouble() - 0.35) < 1e-6 && reply.settings == now(),
+                  "an NR layer value applies");
+            check(setNr(bridge, nr, key, 0.35).result == R::Unchanged, "the same NR value is unchanged");
+        }
+        check(setNr(bridge, nr, "skin", -1).result == R::Accepted && layer().value("skin").toDouble() == -1, "skin goes back to automatic");
+        const auto kept = layer();
+        check(setNr(bridge, nr, "intensity", 1.5).result == R::Refused && layer() == kept, "a value the application refuses leaves the old one");
+        check(setNr(bridge, nr, "runtime", 3).result == R::Invalid && layer() == kept, "only the four NR keys can be set");
+        check(setNr(bridge, 99, "tone", 1).result == R::Invalid, "an index past the chain is invalid");
+        check(fgNode(bridge) && setNr(bridge, int(fgNode(bridge) - state(bridge).chain.nodes.data()), "tone", 1).result == R::Invalid,
+              "the index of another effect is invalid");
+        // A residual layer runs no model: the interface hides these controls.
+        auto& node = state(bridge).chain.nodes[size_t(nr)];
+        node.nr.residualStack = true;
+        check(layer().isEmpty() && setNr(bridge, nr, "tone", 1).result == R::Invalid, "a residual layer is not offered");
+        node.nr.residualStack = false;
+        setNr(bridge, nr, "intensity", 1); setNr(bridge, nr, "tone", 1); setNr(bridge, nr, "structure", 1);
+    }
+
+    // In the copy beside runtime files: changes that need an available backend.
+    static void withRuntimes(QmlPlayerBridge& bridge) {
+        const auto fg = [&] { return bridge.localControlSettings().value("fg").toObject(); };
+        const auto rows = fg().value("backends").toArray();
+        if (!listed(rows, "name", "anr").value("available").toBool() || !listed(rows, "name", "fsr3").value("available").toBool()) {
+            std::printf("  skipped: no graphics card that runs these backends\n");
+            return;
+        }
+        fgNode(bridge);
+        allOff(bridge);
+        run(bridge, ControlAction::FgBackendSet, 0, false, -1, "anr");
+        check(fg().value("backend").toString() == "anr", "an available backend applies");
+        check(run(bridge, ControlAction::FgSet, 0, true).result == R::Accepted, "fg on applies");
+        check(run(bridge, ControlAction::FgMultiplierSet, 4).result == R::Accepted && fg().value("multiplier").toInt() == 4, "4X applies");
+        const auto reply = run(bridge, ControlAction::FgBackendSet, 0, false, -1, "fsr3");
+        const auto effective = reply.settings.value("fg").toObject();
+        check(reply.result == R::Accepted && effective.value("backend").toString() == "fsr3" && effective.value("multiplier").toInt() == 2 &&
+                  effective.value("multiplierChoices").toArray() == QJsonArray{2},
+              "a backend change that lowers the multiplier says so in its reply");
+        check(reply.message == QmlPlayerBridge::tr("所选补帧后端的倍率已调整为 %1X").arg(2), "with the application's notice");
+        details(bridge);
+        allOff(bridge);
+    }
+
     static void overHttp(QmlPlayerBridge& bridge, PlaybackServer& server) {
         check(server.setControlEnabled(true), "control enabled for the HTTP checks");
         auto reply = http(server, "GET", "/control/state");
@@ -293,8 +460,17 @@ struct LocalControlBridgeTest {
         check(reply.startsWith("HTTP/1.1 200 ") && replyJson(reply).value("items").toArray().size() == 3, "GET /control/presets through the bridge");
         reply = http(server, "GET", "/control/metrics");
         check(reply.startsWith("HTTP/1.1 200 ") && replyJson(reply).contains("effectiveMultiplier"), "GET /control/metrics through the bridge");
+        reply = http(server, "GET", "/control/settings");
+        check(reply.startsWith("HTTP/1.1 200 ") && replyJson(reply).value("fg").toObject().contains("backends"), "GET /control/settings through the bridge");
+        const int rate = bridge.contentRate() == 6 ? 0 : 6;
+        reply = http(server, "POST", "/control/content-rate", "{\"value\":" + QByteArray::number(rate) + "}");
+        check(reply.startsWith("HTTP/1.1 202 ") && replyJson(reply).value("settings").toObject().value("contentRate").toInt() == rate,
+              "POST /control/content-rate replies with the settings in effect");
+        reply = http(server, "POST", "/control/fg/backend", R"({"name":"none"})");
+        check(reply.startsWith("HTTP/1.1 400 ") && replyJson(reply).value("error").toString() == "invalid", "an unknown backend is 400");
         reply = http(server, "POST", "/control/preset", R"({"name":"LC-1"})");
-        check(reply.startsWith("HTTP/1.1 202 ") && state(bridge).lastAppliedPresetName == L"LC-1", "POST /control/preset by name");
+        check(reply.startsWith("HTTP/1.1 202 ") && state(bridge).lastAppliedPresetName == L"LC-1" && !replyJson(reply).contains("settings"),
+              "POST /control/preset by name");
         reply = http(server, "POST", "/control/fg/multiplier", R"({"value":1})");
         check(reply.startsWith("HTTP/1.1 400 ") && replyJson(reply).value("error").toString() == "invalid" &&
                   !replyJson(reply).value("message").toString().isEmpty(),
@@ -341,8 +517,27 @@ struct LocalControlBridgeTest {
 };
 }  // namespace veyra::ui
 
+// Runs a copy of this program beside empty runtime files; its exit code.
+int runBesideRuntimes(const QString& root) {
+    const QString folder = root + "/with-runtimes";
+    for (const auto* file : {"runtime_local/nvidia/anr/nvngx_dlssg.dll", "runtime_local/amd/fidelityfx/amd_fidelityfx_loader_dx12.dll",
+                             "runtime_local/amd/fidelityfx/amd_fidelityfx_framegeneration_dx12.dll",
+                             "runtime_local/amd/fidelityfx/amd_fidelityfx_upscaler_dx12.dll", "shaders/NisSdr.dxil", "shaders/NisHdr.dxil"}) {
+        const QString path = folder + "/" + QString::fromLatin1(file);
+        if (!QDir().mkpath(QFileInfo(path).path()) || !writeFile(path, {})) return -1;
+    }
+    const QString program = folder + "/local_control_with_runtimes.exe";
+    if (!QFile::copy(QCoreApplication::applicationFilePath(), program)) return -1;
+    std::fflush(stdout);
+    QProcess process;
+    process.setProcessChannelMode(QProcess::ForwardedChannels);
+    process.start(program, {folder + "/scratch", "--with-runtimes"});
+    return process.waitForFinished(120000) && process.exitStatus() == QProcess::NormalExit ? process.exitCode() : -1;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    const bool withRuntimes = argc == 3 && qstrcmp(argv[2], "--with-runtimes") == 0;
+    if (argc != 2 && !withRuntimes) return 2;
     char disableUpdate[] = "--portable-update-probe";
     char* appArgs[] = {argv[0], argv[1], disableUpdate, nullptr};
     int appArgCount = 3;
@@ -355,6 +550,13 @@ int main(int argc, char** argv) {
     auto engine = std::make_unique<veyra::engine::EngineController>();
     using T = veyra::ui::LocalControlBridgeTest;
     using veyra::ui::QmlPlayerBridge;
+    if (withRuntimes) {
+        QmlPlayerBridge bridge(*engine, dataDir);
+        T::withRuntimes(bridge);
+        std::printf("  with runtimes: assertions=%d failures=%d\n", assertions, failures);
+        return failures ? 1 : 0;
+    }
+    check(runBesideRuntimes(root) == 0, "changes that need a runtime (run beside empty runtime files)");
     {
         veyra::ui::PlaybackServer server([](const QString&) {});
         QmlPlayerBridge bridge(*engine, dataDir);
@@ -368,6 +570,9 @@ int main(int argc, char** argv) {
         T::presets(bridge);
         T::frameGeneration(bridge);
         T::toggles(bridge);
+        T::settingsShape(bridge);
+        T::backends(bridge);
+        T::details(bridge);
         T::overHttp(bridge, server);
         T::controlFile(bridge, server, profile);
         // Teardown removes the file (here the bridge goes first; the next block reverses it).
