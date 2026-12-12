@@ -234,10 +234,10 @@ ControlReply QmlPlayerBridge::setLocalControlOption(const QString& name, const Q
     // Following the display would set the target back: choosing one ends it, as in the interface.
     const bool unfollow = name == QLatin1String("srTargetIndex") && srTargetFollowDisplay();
     if (!unfollow && wanted == before.value(name)) return reply(CaptureControlResult::Unchanged);
-    // What the interface greys out. Switching off always works.
+    // What the interface greys out. The first two can always be switched off; the third is greyed out both ways.
     if (name == QLatin1String("dlssgLite") && target->toBool() && !dlssgLiteAvailable()) return reply(CaptureControlResult::Refused, dlssgLiteHint());
     if (name == QLatin1String("variableRefresh") && target->toBool() && vrrState() < 2) return reply(CaptureControlResult::Refused, vrrHint());
-    if (name == QLatin1String("vfgPerfOptimized") && (vfgPerfOptimizedLocked() || (target->toBool() && !vfgPerfOptimizedAvailable()))) return reply(CaptureControlResult::Refused);
+    if (name == QLatin1String("vfgPerfOptimized") && (vfgPerfOptimizedLocked() || !vfgPerfOptimizedAvailable())) return reply(CaptureControlResult::Refused);
     // These backends estimate motion themselves; the setter would store a value nobody sees.
     if (name == QLatin1String("fgMotionSource") && !engine::motionUsesFlow(engine::MotionSource::OpticalFlow, settings().frameGenerationBackend))
         return reply(CaptureControlResult::Refused);
