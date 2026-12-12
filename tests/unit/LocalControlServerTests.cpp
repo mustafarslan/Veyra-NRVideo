@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
     QList<ControlCommand> commands;
     CaptureControlResult next = CaptureControlResult::Accepted;
     QString nextMessage;
-    int stateReads = 0, presetReads = 0;
+    int stateReads = 0, presetReads = 0, metricReads = 0;
     PlaybackServer server([](const QString&) {});
     if (!server.listen(0)) return 1;
     server.setCommandHandlers([&](const ControlCommand& command) {
@@ -35,7 +35,8 @@ int main(int argc, char** argv) {
         return ControlReply{next, nextMessage};
     }, [&] { ++stateReads; return QJsonObject{{"recording", false}, {"fgMultiplier", 2}}; },
        [&] { ++presetReads; return QJsonObject{{"current", "A"}, {"mode", "list"},
-                                                {"items", QJsonArray{QJsonObject{{"index", 0}, {"name", "A"}}}}}; });
+                                                {"items", QJsonArray{QJsonObject{{"index", 0}, {"name", "A"}}}}}; },
+       [&] { ++metricReads; return QJsonObject{{"running", false}, {"gpu", QJsonValue()}}; });
 
     const QByteArray host = "127.0.0.1:" + QByteArray::number(server.serverPort());
     const auto request = [&](const QByteArray& bytes) {
@@ -62,6 +63,7 @@ int main(int argc, char** argv) {
     // Off until enabled; the token is required.
     check(status(call("POST", "/control/preset/next"), 404) && commands.isEmpty(), "disabled: new routes are not found");
     check(status(call("GET", "/control/presets"), 404) && presetReads == 0, "disabled: presets are not found");
+    check(status(call("GET", "/control/metrics"), 404) && metricReads == 0, "disabled: metrics are not found");
     check(server.setControlEnabled(true), "enable");
     check(status(call("POST", "/control/preset/next"), 403) && commands.isEmpty(), "no token: refused");
     bearer = "Authorization: Bearer wrong\r\n";
@@ -70,6 +72,12 @@ int main(int argc, char** argv) {
     check(status(call("POST", "/control/sr", R"({"enabled":true})", "Origin: https://example.invalid\r\n"), 403), "browser origin refused");
     check(status(call("POST", "/control/sr", R"({"enabled":true})", "Sec-Fetch-Mode: cors\r\n"), 403), "fetch metadata refused");
     check(commands.isEmpty(), "security rejections never dispatch");
+    {
+        const auto valid = bearer;
+        bearer = "Authorization: Bearer wrong\r\n";
+        check(status(call("GET", "/control/metrics"), 403) && metricReads == 0, "metrics need the token");
+        bearer = valid;
+    }
 
     // Every route reaches the handler with its typed parameters.
     struct Case { QByteArray path, body; ControlAction action; int index; QString name; bool enabled; int value; };
@@ -189,6 +197,19 @@ int main(int argc, char** argv) {
     check(status(call("GET", "/control/presets", "{}"), 400), "reads take no body");
     check(call("GET", "/control/state", "{}").contains(R"({"ok":false,"error":"unexpected body"})"), "state with a body keeps its 400");
 
+    // Metrics have their own limiter: sampling them never blocks the state, nor the reverse.
+    {
+        const QByteArray tail = " HTTP/1.1\r\nHost: " + host + "\r\n" + bearer + "Content-Length: 0\r\n\r\n";
+        wait(300);
+        const int before = metricReads;
+        const auto metrics = request("GET /control/metrics" + tail);
+        check(status(metrics, 200) && metrics.contains(R"("gpu":null)") && metrics.contains(R"("ok":true)"), "metrics reply");
+        check(status(request("GET /control/state" + tail), 200), "state right after metrics is not limited");
+        check(status(request("GET /control/metrics" + tail), 429) && metricReads == before + 1, "metrics keep a 250 ms limit of their own");
+    }
+    check(status(call("GET", "/control/metrics", "{}"), 400), "metrics take no body");
+    check(status(call("POST", "/control/metrics"), 404), "metrics are read-only");
+
     // Writes: one every 300 ms, one in flight.
     {
         commands.clear();
@@ -252,6 +273,7 @@ int main(int argc, char** argv) {
     };
     check(status(legacyCall("POST", "/control/preset/next"), 404) && legacyCalls == 0, "capture-only handler: new write routes 404");
     check(status(legacyCall("GET", "/control/presets"), 404), "capture-only handler: presets 404");
+    check(status(legacyCall("GET", "/control/metrics"), 404), "capture-only handler: metrics 404");
     check(status(legacyCall("POST", "/control/screenshot"), 202) && legacyCalls == 1, "capture-only handler: capture routes work");
 
     std::cout << checks << " checks, " << failed << " failures\n";

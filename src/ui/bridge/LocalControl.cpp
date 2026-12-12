@@ -10,6 +10,7 @@
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/ui/PlaybackServer.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -312,6 +313,32 @@ QJsonObject QmlPlayerBridge::localControlPresets() const {
     return {{"current", current.isEmpty() ? QJsonValue() : QJsonValue(current)},
             {"mode", impl_->chain.mode == engine::ChainMode::Node ? "node" : "list"},
             {"items", items}};
+}
+
+QJsonValue savedRecordingPath(const engine::RecordingStatus& status) {
+    if (status.active || status.finishing || status.failed || status.path.empty()) return {};
+    return utf8Of(status.path);
+}
+
+// The counters and rates Auto Configure samples (autoTuneSample), for a tool that
+// measures over time. Counters are totals of the current session and may restart.
+// What is not measured is null, never 0 or -1.
+QJsonObject QmlPlayerBridge::localControlMetrics() const {
+    auto metrics = QJsonObject::fromVariantMap(autoTuneSample());
+    const auto nullUnless = [&](const char* key, bool known) { if (!known) metrics.insert(QLatin1String(key), QJsonValue()); };
+    for (const auto* key : {"low1", "processingP95", "gpu"}) nullUnless(key, metrics.value(QLatin1String(key)).toDouble() >= 0.0);
+    nullUnless("submitFps", submitFpsKnown());
+    nullUnless("contentFps", metrics.value("contentFps").toDouble() > 0.0);
+    const auto positive = [](double value) { return value > 0.0 ? QJsonValue(value) : QJsonValue(); };
+    const auto kind = sourceKind();
+    metrics.insert("scanoutLow1Fps", scanoutLowFpsKnown() ? QJsonValue(scanoutLowFps()) : QJsonValue());
+    metrics.insert("applying", applying());
+    metrics.insert("sourceKind", kind.isEmpty() ? QJsonValue() : QJsonValue(kind));
+    metrics.insert("sourceFps", positive(sourceFps()));
+    metrics.insert("displayRefreshHz", positive(displayRefreshHz()));
+    metrics.insert("captureDropped", captureDropped());
+    metrics.insert("sampledAtMs", QDateTime::currentMSecsSinceEpoch());
+    return metrics;
 }
 
 void QmlPlayerBridge::syncLocalControlFile() {

@@ -155,7 +155,8 @@ void QmlPlayerBridge::attachLocalCaptureControl(PlaybackServer& server) {
     server.setCommandHandlers([bridge](const ControlCommand& command) {
         return bridge ? bridge->dispatchControlCommand(command) : ControlReply{CaptureControlResult::Unavailable, {}};
     }, [bridge] { return bridge ? bridge->localCaptureControlState() : QJsonObject{}; },
-       [bridge] { return bridge ? bridge->localControlPresets() : QJsonObject{}; });
+       [bridge] { return bridge ? bridge->localControlPresets() : QJsonObject{}; },
+       [bridge] { return bridge ? bridge->localControlMetrics() : QJsonObject{}; });
     connect(&server, &PlaybackServer::controlChanged, this, &QmlPlayerBridge::localCaptureControlChanged);
     connect(&server, &PlaybackServer::controlChanged, this, &QmlPlayerBridge::syncLocalControlFile);
     // A control.json left by a run that crashed holds a dead token: remove it.
@@ -223,6 +224,12 @@ QJsonObject QmlPlayerBridge::localCaptureControlState() const {
     QJsonObject state{{"recording", recording()}, {"recordingFailed", impl_->recordingState.value("failed").toBool()},
             {"replayEnabled", replayEnabled()}, {"replaySaving", impl_->replayState.value("saving").toBool()},
             {"screenshotBusy", screenshotBusy()}, {"screenshotSaved", !impl_->lastScreenshot.isEmpty()}};
+    // The saved files. Read from the recorder: recordingState turns inactive as soon
+    // as a stop is requested, before the file is closed.
+    const auto recorder = impl_->engine.recordingSnapshot();
+    state.insert("recordingFinishing", recorder.finishing);
+    state.insert("recordingPath", savedRecordingPath(recorder));
+    state.insert("screenshotPath", impl_->lastScreenshot.isEmpty() ? QJsonValue() : QJsonValue(impl_->lastScreenshot));
     // Enhancement state for the control API (LocalControl.cpp). submitFps is the
     // rate frames were submitted for presentation, not the display refresh or
     // latency; null while it is not measured.

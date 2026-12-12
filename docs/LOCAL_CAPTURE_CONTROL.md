@@ -35,6 +35,7 @@
 |---|---|---|---|
 | `GET` | `/control/state` | 无 | 查看状态（见下文） |
 | `GET` | `/control/presets` | 无 | 当前模式（列表/节点）的预设 |
+| `GET` | `/control/metrics` | 无 | 性能计数（见下文） |
 | `POST` | `/control/screenshot` | 空 | 按现有截图设置保存当前画面 |
 | `POST` | `/control/record/start` | 空 | 按现有录制设置开始录制 |
 | `POST` | `/control/record/stop` | 空 | 停止录制并交给录制器收尾 |
@@ -69,6 +70,27 @@
 | `captureFps` | 数字或 `null` | 采集卡实际回调帧率；非采集来源或刚开始时为 `null` |
 | `submitFps` | 数字或 `null` | 提交呈现的帧率；未测得时为 `null`。**不是显示器刷新率，也不是延迟** |
 | `submitFpsSource` | `"engine"`、`"xess-sdk"` 或 `null` | `xess-sdk` 表示 XeSS SDK 自行呈现时 SDK 报告的提交数（含生成帧） |
+| `recordingFinishing` | 布尔 | 录制文件仍在后台收尾 |
+| `recordingPath` | 字符串或 `null` | 最近一次录制的文件；录制中、收尾中或录制失败时为 `null` |
+| `screenshotPath` | 字符串或 `null` | 最近保存的截图 |
+
+### 性能计数
+
+`GET /control/metrics` 只读，返回“一键适配”所用的同一组计数，供工具连续采样。未测得的值为 `null`，不会是 0 或 -1。
+
+| 字段 | 含义 |
+|---|---|
+| `running`、`capture`、`image`、`applying` | 是否正在播放、是否采集来源、是否图片、设置是否仍在应用 |
+| `sourceKind`、`sourceFps`、`contentFps` | 来源类型、标称帧率、识别出的内容帧率 |
+| `submitFps`、`low1`、`scanoutLow1Fps` | 提交帧率、提交 1% Low、显示器实际扫描输出的 1% Low |
+| `effectiveMultiplier`、`stepDown`、`budgetLimited` | 实际生效的补帧倍率、是否已自动降档、是否受时间预算限制 |
+| `gpu`、`processingP95`、`displayRefreshHz` | GPU 占用（%）、增强处理耗时 P95（毫秒）、显示器刷新率 |
+| `sourceAccepted`、`mailboxOverwritten`、`captureDropped` | 累计：接收的源帧、被新帧覆盖的源帧、采集丢帧 |
+| `realPresented`、`generatedPresented`、`xessPresented` | 累计：已呈现的真实帧、生成帧、XeSS SDK 呈现的帧 |
+| `candidates`、`evaluated`、`skipped`、`reduced`、`expired` | 累计：补帧候选、已计算、计算前跳过、降低倍率、计算后过期 |
+| `sampledAtMs` | 采样时间（Unix 毫秒） |
+
+累计值属于当前会话，切换来源或重建处理链后可能重新计数：请逐次相减，并忽略变小的情况。
 
 ### 返回值
 
@@ -88,7 +110,7 @@
 | 415 | `unsupported_media_type` | 有请求体但不是 `application/json` |
 | 429 | `rate_limited` | 请求过快 |
 
-所有路由共用：未开启为 `404`，凭据错误或已作废为 `403`，未知路由为 `404`。HTTP 请求本身有问题时（格式错误、缺少 `Content-Length`、超过 64 KiB、超时、连接过多），在进入路由之前就返回 `400`、`411`、`413`、`408` 或 `503`，`error` 为各自的英文说明。读请求（`state` 和 `presets` 共用）至少间隔 250 毫秒，写请求至少间隔 300 毫秒，且同一时间只处理一个写请求。
+所有路由共用：未开启为 `404`，凭据错误或已作废为 `403`，未知路由为 `404`。HTTP 请求本身有问题时（格式错误、缺少 `Content-Length`、超过 64 KiB、超时、连接过多），在进入路由之前就返回 `400`、`411`、`413`、`408` 或 `503`，`error` 为各自的英文说明。读请求（`state` 和 `presets` 共用，`metrics` 单独计算）至少间隔 250 毫秒，写请求至少间隔 300 毫秒，且同一时间只处理一个写请求。
 
 录制和截图接口沿用了 Arucious 提议的本机录制控制入口。 [PR #356](https://github.com/Likely7/Veyra-NRVideo/pull/356)
 
@@ -131,6 +153,7 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 |---|---|---|---|
 | `GET` | `/control/state` | none | State (below) |
 | `GET` | `/control/presets` | none | Presets of the current mode (list or node) |
+| `GET` | `/control/metrics` | none | Performance counters (below) |
 | `POST` | `/control/screenshot` | empty | Save a screenshot with the current screenshot settings |
 | `POST` | `/control/record/start` | empty | Start recording with the current recording settings |
 | `POST` | `/control/record/stop` | empty | Stop recording; the recorder finishes the file |
@@ -170,6 +193,27 @@ The preset, FG, SR and NR fields are the current settings, which may still be be
 | `captureFps` | number or `null` | Measured capture-card callback rate; `null` for other sources and right after start |
 | `submitFps` | number or `null` | Rate frames are submitted for presentation; `null` while not measured. **Not the display refresh rate and not latency** |
 | `submitFpsSource` | `"engine"`, `"xess-sdk"` or `null` | `xess-sdk`: the XeSS SDK presents frames itself and this is its reported submit rate, generated frames included |
+| `recordingFinishing` | bool | The recording's file is still being finished in the background |
+| `recordingPath` | string or `null` | The last recording's file; `null` while recording, while the file is being finished, and after a failed recording |
+| `screenshotPath` | string or `null` | The last screenshot saved |
+
+### Metrics
+
+`GET /control/metrics` is read-only and returns the counters Auto Configure uses, for a tool that samples over time. A value that is not measured is `null`, never 0 or -1.
+
+| Field | Meaning |
+|---|---|
+| `running`, `capture`, `image`, `applying` | Playing; a capture source; an image; settings still being applied |
+| `sourceKind`, `sourceFps`, `contentFps` | Kind of source, its nominal rate, the content rate detected in it |
+| `submitFps`, `low1`, `scanoutLow1Fps` | Submit rate, its 1% low, and the 1% low of what the display scanned out |
+| `effectiveMultiplier`, `stepDown`, `budgetLimited` | FG multiplier in effect; whether it was stepped down; whether the frame budget limits it |
+| `gpu`, `processingP95`, `displayRefreshHz` | GPU load (%), P95 of enhancement processing (ms), display refresh rate |
+| `sourceAccepted`, `mailboxOverwritten`, `captureDropped` | Totals: source frames accepted, replaced by a newer one, dropped by capture |
+| `realPresented`, `generatedPresented`, `xessPresented` | Totals: real frames, generated frames, and frames the XeSS SDK presented |
+| `candidates`, `evaluated`, `skipped`, `reduced`, `expired` | Totals: FG candidates, evaluated, skipped before evaluation, reduced, expired after evaluation |
+| `sampledAtMs` | Time of the sample (Unix ms) |
+
+Totals belong to the current session and can restart when the source changes or the chain is rebuilt: subtract sample by sample and ignore a step backwards.
 
 ### Replies
 
@@ -192,7 +236,7 @@ The capture routes keep their original error replies (`capture busy`, `capture u
 On every route, control off gives `404`, a wrong or revoked credential gives `403`, and an unknown route gives `404`. A request that is broken at the HTTP level (malformed, no `Content-Length`, over 64 KiB, timed out, too many connections) gets `400`, `411`, `413`, `408` or `503` before any route is looked at, with its own English text in `error`.
 
 Rate limits:
-- reads (`state` and `presets` share one limiter): at least 250 ms apart;
+- reads (`state` and `presets` share one limiter, `metrics` has its own): at least 250 ms apart;
 - writes: at least 300 ms apart, and only one write is handled at a time.
 
 The capture routes follow the local recording control entry point proposed by Arucious. [PR #356](https://github.com/Likely7/Veyra-NRVideo/pull/356)

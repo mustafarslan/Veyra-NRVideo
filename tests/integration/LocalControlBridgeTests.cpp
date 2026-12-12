@@ -135,6 +135,46 @@ struct LocalControlBridgeTest {
               "with nothing playing, captureFps and submitFps are null, not 0");
     }
 
+    static void savedPaths(QmlPlayerBridge& bridge) {
+        const auto st = bridge.localCaptureControlState();
+        check(st.value("recordingFinishing").isBool() && !st.value("recordingFinishing").toBool() && st.contains("recordingPath") &&
+                  st.value("recordingPath").isNull() && st.contains("screenshotPath") && st.value("screenshotPath").isNull(),
+              "with nothing saved, the saved-file paths are null");
+        engine::RecordingStatus status;
+        status.path = L"C:\\clips\\a.mp4";
+        status.active = true;
+        check(savedRecordingPath(status).isNull(), "no recording path while recording");
+        status.active = false; status.finishing = true;
+        check(savedRecordingPath(status).isNull(), "no recording path while the file is being finished");
+        status.finishing = false;
+        check(savedRecordingPath(status).toString() == "C:\\clips\\a.mp4", "the recording path once the file is closed");
+        status.failed = true;
+        check(savedRecordingPath(status).isNull(), "no recording path after a failed recording");
+    }
+
+    static void metrics(QmlPlayerBridge& bridge) {
+        auto& s = state(bridge);
+        const auto idle = bridge.localControlMetrics();
+        bool present = true;
+        for (const auto* k : {"running", "capture", "image", "submitFps", "low1", "realPresented", "generatedPresented", "expired",
+                              "skipped", "reduced", "evaluated", "candidates", "sourceAccepted", "mailboxOverwritten", "xessPresented",
+                              "processingP95", "stepDown", "budgetLimited", "effectiveMultiplier", "contentFps", "gpu", "scanoutLow1Fps",
+                              "applying", "sourceKind", "sourceFps", "displayRefreshHz", "captureDropped", "sampledAtMs"})
+            present &= idle.contains(QLatin1String(k));
+        check(present, "metrics have every documented key");
+        bool unknown = true;
+        for (const auto* k : {"submitFps", "low1", "processingP95", "contentFps", "scanoutLow1Fps", "sourceKind", "sourceFps"})
+            unknown &= idle.value(QLatin1String(k)).isNull();
+        check(unknown && !idle.value("running").toBool(), "with nothing playing, unmeasured values are null, not 0 or -1");
+        check(idle.value("realPresented").isDouble() && idle.value("sampledAtMs").toDouble() > 0, "counters and the sample time are numbers");
+        const double load = s.gpuUtil.load();
+        s.gpuUtil = -1.0;
+        check(bridge.localControlMetrics().value("gpu").isNull(), "an unavailable GPU counter is null");
+        s.gpuUtil = 0.0;
+        check(bridge.localControlMetrics().value("gpu").isDouble(), "a GPU load of 0 is a measurement");
+        s.gpuUtil = load;
+    }
+
     static void presets(QmlPlayerBridge& bridge) {
         auto& s = state(bridge);
         QSignalSpy notices(&bridge, &QmlPlayerBridge::notice);
@@ -251,6 +291,8 @@ struct LocalControlBridgeTest {
               "GET /control/state through the bridge has old and new keys");
         reply = http(server, "GET", "/control/presets");
         check(reply.startsWith("HTTP/1.1 200 ") && replyJson(reply).value("items").toArray().size() == 3, "GET /control/presets through the bridge");
+        reply = http(server, "GET", "/control/metrics");
+        check(reply.startsWith("HTTP/1.1 200 ") && replyJson(reply).contains("effectiveMultiplier"), "GET /control/metrics through the bridge");
         reply = http(server, "POST", "/control/preset", R"({"name":"LC-1"})");
         check(reply.startsWith("HTTP/1.1 202 ") && state(bridge).lastAppliedPresetName == L"LC-1", "POST /control/preset by name");
         reply = http(server, "POST", "/control/fg/multiplier", R"({"value":1})");
@@ -321,6 +363,8 @@ int main(int argc, char** argv) {
         pump(10);
         check(!server.controlEnabled(), "control is off at launch by default");
         T::stateKeys(bridge);
+        T::savedPaths(bridge);
+        T::metrics(bridge);
         T::presets(bridge);
         T::frameGeneration(bridge);
         T::toggles(bridge);

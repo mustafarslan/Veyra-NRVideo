@@ -235,6 +235,10 @@ struct DisplayEventFilter final : QAbstractNativeEventFilter {
 
 class ModelAssets;
 
+// The last recording's file for the control API: null until the recorder has closed
+// it, and after a recording that failed.
+QJsonValue savedRecordingPath(const engine::RecordingStatus& status);
+
 struct QmlPlayerBridge::Impl {
     // Per-layer on/off before the NR master switch turned them all off.
     std::vector<bool> nrMasterRestore;

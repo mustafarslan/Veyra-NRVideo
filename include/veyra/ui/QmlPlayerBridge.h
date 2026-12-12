@@ -1920,6 +1920,7 @@ private:
     // the same bridge action a hotkey or the interface uses.
     ControlReply dispatchControlCommand(const ControlCommand& command);
     QJsonObject localControlPresets() const;
+    QJsonObject localControlMetrics() const;
     // The preset the live chain matches, or empty (currentPresetName() then says 自定义).
     QString matchedPresetName() const;
     // control.json ({endpoint, token, pid, started}) in the data directory while

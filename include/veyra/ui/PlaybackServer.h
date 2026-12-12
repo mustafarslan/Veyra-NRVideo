@@ -63,8 +63,9 @@ public:
 
     // Capture routes only (screenshot, record, replay); the other control routes answer 404.
     void setControlHandlers(ControlHandler control, StateHandler state);
-    // Every control route. `presets` answers GET /control/presets.
-    void setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets);
+    // Every control route. `presets` answers GET /control/presets, `metrics` GET /control/metrics
+    // (404 without a handler).
+    void setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics = {});
     bool setControlEnabled(bool enabled);
     bool controlAvailable() const { return server_.isListening() && command_ && state_; }
     bool controlEnabled() const { return !controlToken_.isEmpty(); }
@@ -86,11 +87,12 @@ private:
     CommandHandler command_;
     StateHandler state_;
     ListHandler presets_;
+    StateHandler metrics_;
     bool captureOnly_ = false;
     QByteArray controlToken_;
     quint64 controlGeneration_ = 0;
     bool controlPending_ = false;
-    QElapsedTimer lastControlRead_, lastControlWrite_;
+    QElapsedTimer lastControlRead_, lastMetricsRead_, lastControlWrite_;
 };
 
 } // namespace veyra::ui

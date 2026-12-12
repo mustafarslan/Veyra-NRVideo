@@ -157,15 +157,17 @@ void PlaybackServer::setControlHandlers(ControlHandler control, StateHandler sta
     };
     state_ = std::move(state);
     presets_ = nullptr;
+    metrics_ = nullptr;
     captureOnly_ = true;
     emit controlChanged();
 }
 
-void PlaybackServer::setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets) {
+void PlaybackServer::setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics) {
     setControlEnabled(false);
     command_ = std::move(command);
     state_ = std::move(state);
     presets_ = std::move(presets);
+    metrics_ = std::move(metrics);
     captureOnly_ = false;
     emit controlChanged();
 }
@@ -176,6 +178,7 @@ bool PlaybackServer::setControlEnabled(bool enabled) {
     ++controlGeneration_;
     controlPending_ = false;
     lastControlRead_.invalidate();
+    lastMetricsRead_.invalidate();
     lastControlWrite_.invalidate();
     if (enabled) {
         std::array<quint32, 8> random;
@@ -274,16 +277,19 @@ void PlaybackServer::handleControl(QTcpSocket* socket, const QByteArray& method,
         return;
     }
 
-    // Reads: the state, and the presets of the current mode. One limiter for both.
+    // Reads: the state, and the presets of the current mode, with one limiter for both.
+    // The metrics have their own, so sampling them never blocks the state.
     const bool presetsRead = path == "/control/presets" && !captureOnly_ && presets_;
-    if (method == "GET" && (path == "/control/state" || presetsRead)) {
+    const bool metricsRead = path == "/control/metrics" && !captureOnly_ && metrics_;
+    if (method == "GET" && (path == "/control/state" || presetsRead || metricsRead)) {
         if (!body.isEmpty()) { respond(socket, 400, R"({"ok":false,"error":"unexpected body"})"); return; }
-        if (lastControlRead_.isValid() && lastControlRead_.elapsed() < 250) {
+        auto& lastRead = metricsRead ? lastMetricsRead_ : lastControlRead_;
+        if (lastRead.isValid() && lastRead.elapsed() < 250) {
             respond(socket, 429, R"({"ok":false,"error":"state rate limit"})");
             return;
         }
-        lastControlRead_.start();
-        auto state = presetsRead ? presets_() : state_();
+        lastRead.start();
+        auto state = metricsRead ? metrics_() : presetsRead ? presets_() : state_();
         state.insert("ok", true);
         respond(socket, 200, QJsonDocument(state).toJson(QJsonDocument::Compact));
         return;
