@@ -24,6 +24,7 @@
 #include <QTimer>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <memory>
 
 #include <windows.h>
@@ -152,6 +153,7 @@ struct LocalControlBridgeTest {
               "with nothing saved, the saved-file paths are null");
         engine::RecordingStatus status;
         status.path = L"C:\\clips\\a.mp4";
+        status.saved = 1;
         status.active = true;
         check(savedRecordingPath(status).isNull(), "no recording path while recording");
         status.active = false; status.finishing = true;
@@ -160,6 +162,11 @@ struct LocalControlBridgeTest {
         check(savedRecordingPath(status).toString() == "C:\\clips\\a.mp4", "the recording path once the file is closed");
         status.failed = true;
         check(savedRecordingPath(status).isNull(), "no recording path after a failed recording");
+        // Stopped before its first picture: the recorder still names the file before it.
+        status.failed = false;
+        check(savedRecordingPath(status, 1).isNull(), "a recording that saved nothing does not report an older file");
+        status.saved = 2;
+        check(savedRecordingPath(status, 1).toString() == "C:\\clips\\a.mp4", "the next saved recording is reported");
     }
 
     static void metrics(QmlPlayerBridge& bridge) {
@@ -451,6 +458,17 @@ struct LocalControlBridgeTest {
         for (const auto* group : {"sharpness", "sr", "nr", "fg", "color", "hdr", "audio", "display", "capture"})
             check(groups.contains(QLatin1String(group)), "every group of settings has options");
 
+        // setProperty on a name the bridge does not have would "work" and change nothing.
+        bool real = true;
+        for (const auto& name : names) {
+            if (name.startsWith("color.") || name == "audioOutput") continue;
+            const int index = bridge.metaObject()->indexOfProperty(name.toLatin1().constData());
+            const bool ok = index >= 0 && bridge.metaObject()->property(index).isWritable();
+            if (!ok) std::printf("  option %s is not a writable property\n", qPrintable(name));
+            real &= ok;
+        }
+        check(real, "every option is a writable property of the bridge");
+
         // Every bool and number option goes to another value and back, or is refused and stays.
         int accepted = 0;
         for (const auto& v : items()) {
@@ -479,6 +497,7 @@ struct LocalControlBridgeTest {
         }
         std::printf("  options changed and put back: %d\n", accepted);
         check(accepted > 45, "most options can be changed here");
+        linkedOptions(bridge);
         check(set("displaySync", 0.5).result == R::Invalid, "a whole-number option refuses a fraction");
         check(set("audioOutput", "no such device").result == R::Invalid && value("audioOutput").toString().isEmpty(), "only a listed choice is accepted");
         for (const auto* name : {"remotePlayPin", "captureDeviceId", "objectName", "currentPage", "color.nothing", "exportHevc"})
@@ -496,6 +515,116 @@ struct LocalControlBridgeTest {
         s.videoSrQuality = 4;
         check(state(bridge).commit(s) && set("smartSr", true).result == R::Accepted && bridge.smartSr(), "Smart SR switches on with a standard level");
         check(state(bridge).commit(before), "the SR level is put back");
+    }
+
+    // Options that are more than one value going to one setter.
+    static void linkedOptions(QmlPlayerBridge& bridge) {
+        auto& s = state(bridge);
+        const auto option = [&](const char* name) { return listed(bridge.localControlOptions().value("items").toArray(), "name", QString::fromLatin1(name)); };
+        const auto set = [&](const char* name, const QJsonValue& to) {
+            ControlCommand c;
+            c.action = ControlAction::OptionSet; c.name = QString::fromLatin1(name); c.option = to;
+            return bridge.dispatchControlCommand(c);
+        };
+        const auto before = bridge.settings();
+
+        // A fixed SR target ends following the display, which would set it back.
+        bridge.setSrTargetFollowDisplay(true);
+        const int followed = bridge.srTargetIndex();
+        auto reply = set("srTargetIndex", followed);
+        check(reply.result == R::Accepted && !bridge.srTargetFollowDisplay() && bridge.srTargetIndex() == followed &&
+                  reply.settings.value("srTargetFollowDisplay") == QJsonValue(false),
+              "choosing the size the display gave keeps it, and says that following is off");
+        bridge.setSrTargetFollowDisplay(true);
+        const int other = followed == 1 ? 2 : 1;
+        reply = set("srTargetIndex", other);
+        bridge.applyDisplaySrTarget();  // what the display timer does
+        check(reply.result == R::Accepted && bridge.srTargetIndex() == other, "an SR target stays after the next display check");
+        bridge.setSrTargetFollowDisplay(true);
+        check(set("srTargetIndex", 9).result == R::Invalid && bridge.srTargetFollowDisplay(), "a refused target leaves following on");
+        bridge.setSrTargetFollowDisplay(false);
+
+        // A backend that estimates motion itself ignores the source: nothing is stored behind its back.
+        auto e = bridge.settings();
+        e.frameGenerationBackend = engine::FrameGenerationBackend::Vfg;
+        e.fgMotion = engine::MotionSource::Zero;
+        check(s.commit(e), "VFG with zero motion is set");
+        reply = set("fgMotionSource", 1);
+        check(reply.result == R::Refused && !reply.message.isEmpty() && bridge.settings().fgMotion == engine::MotionSource::Zero,
+              "a motion source the backend ignores is refused and not stored");
+        check(s.commit(before), "the settings are put back");
+
+        // What another option moves is in the reply.
+        run(bridge, ControlAction::ContentRateSet, 0);
+        set("fgSmooth", false);
+        reply = set("fgSmooth", true);
+        const bool moved = bridge.contentRate() != 0;
+        std::printf("  smooth FG moved the content rate: %d\n", moved);
+        check(reply.result == R::Accepted && reply.settings.value("fgSmooth") == QJsonValue(true) &&
+                  reply.settings.contains("contentRate") == moved && (!moved || reply.settings.value("contentRate").toInt() == bridge.contentRate()),
+              "a change of the content rate is in the reply");
+        set("fgSmooth", false);
+        run(bridge, ControlAction::ContentRateSet, 0);
+        set("hudAllEffects", false); set("hudLock", false);
+        reply = set("hudAllEffects", true);
+        check(reply.result == R::Accepted && bridge.property("hudLock").toBool() == reply.settings.value("hudLock").toBool(),
+              "an option that switches another one says so");
+        set("hudAllEffects", false); set("hudLock", false);
+        check(s.commit(before), "the settings are put back again");
+
+        // What the interface greys out cannot be switched on, but always off.
+        const int vrr = s.vrrState;
+        set("variableRefresh", false);
+        s.vrrState = 1;
+        reply = set("variableRefresh", true);
+        check(reply.result == R::Refused && reply.message == bridge.vrrHint() && !bridge.variableRefresh(), "VRR is refused on a display without it, with the reason");
+        s.vrrState = 2;
+        check(set("variableRefresh", true).result == R::Accepted, "VRR switches on where the interface allows it");
+        s.vrrState = 1;
+        check(set("variableRefresh", false).result == R::Accepted && !bridge.variableRefresh(), "VRR can always be switched off");
+        s.vrrState = vrr;
+        if (!bridge.dlssgLiteAvailable()) {
+            reply = set("dlssgLite", true);
+            check(reply.result == R::Refused && reply.message == bridge.dlssgLiteHint() && !bridge.dlssgLite(), "DLSS performance mode needs its runtime");
+        }
+
+        // The audio outputs are read for the request: nobody opened the audio dialog here.
+        s.audioEndpoints.clear();
+        const auto outputs = option("audioOutput").value("choices").toArray();
+        check(outputs.size() == int(s.audioEndpoints.size()) + 1 && s.audioEndpoints.size() == sink::enumerateRenderEndpoints().size(),
+              "every connected audio output is a choice");
+        if (outputs.size() > 1) {
+            const auto id = outputs[1].toObject().value("id").toString();
+            check(set("audioOutput", id).result == R::Accepted, "an audio output can be chosen");
+            s.audioEndpoints.clear();
+            check(set("audioOutput", "").result == R::Accepted, "the default audio output can be chosen");
+            s.audioEndpoints.clear();
+            check(set("audioOutput", id).result == R::Accepted, "and the output before it again");
+            set("audioOutput", "");
+        }
+        bridge.setPreference("audioDevice", "unplugged");
+        check(set("audioOutput", "unplugged").result == R::Unchanged, "the saved output is accepted while it is not connected");
+        bridge.setPreference("audioDevice", "");
+
+        // 自动 has the lowest int as its id.
+        source::CaptureDevice card, sound;
+        card.name = L"card"; card.path = L"card-path"; card.hasEmbeddedAudio = true;
+        const auto video = s.captureVideo; const auto audio = s.captureAudio;
+        const auto device = s.captureDevice; const int choice = s.captureAudioChoice; const unsigned channels = s.captureAudioChannels;
+        s.captureVideo = {card}; s.captureAudio.clear(); s.captureDevice = card.path;
+        const auto inputs = option("captureAudioChoice").value("choices").toArray();
+        const int automatic = std::numeric_limits<int>::min();
+        bool offered = false;
+        for (const auto& entry : inputs) offered |= entry.toObject().value("id").toInt() == automatic;
+        std::printf("  automatic capture audio offered: %d\n", offered);
+        check(offered, "the automatic capture audio input is offered");
+        check(set("captureAudioChoice", automatic).result != R::Invalid, "the automatic capture audio input is accepted");
+        check(set("captureAudioChoice", automatic).result == R::Unchanged, "choosing it again changes nothing");
+        s.captureVideo = video; s.captureAudio = audio; s.captureDevice = device; s.captureAudioChoice = choice; s.captureAudioChannels = channels;
+
+        s.openingSource = true;
+        check(run(bridge, ControlAction::CaptureReconnect).result == R::Busy, "no reconnect while a source is opening");
+        s.openingSource = false;
     }
 
     static bool hasPreset(QmlPlayerBridge& bridge, const QString& name) {

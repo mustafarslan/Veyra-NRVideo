@@ -237,7 +237,8 @@ class ModelAssets;
 
 // The last recording's file for the control API: null until the recorder has closed
 // it, and after a recording that failed.
-QJsonValue savedRecordingPath(const engine::RecordingStatus& status);
+// `savedBefore`: files saved before the last recording started.
+QJsonValue savedRecordingPath(const engine::RecordingStatus& status, uint64_t savedBefore = 0);
 // fgMultiplierChoices() as whole numbers, for the control API.
 QJsonArray multiplierNumbers(const QVariantList& choices);
 
@@ -446,6 +447,7 @@ struct QmlPlayerBridge::Impl {
     QVariantMap prefs;
     // Live recording state published by the engine (see LiveRecorder.h).
     QVariantMap recordingState;
+    uint64_t recordingSavedBefore = 0;  // files saved when the last recording started
     std::shared_ptr<engine::RecordingHud> activeRecordingHudMailbox;
     std::unique_ptr<RecordingHudRenderer> displayHud;
     std::unique_ptr<RecordingHudRenderer> recordingHud;

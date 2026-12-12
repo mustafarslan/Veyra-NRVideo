@@ -83,7 +83,9 @@ bool QmlPlayerBridge::startRecording(const QString& source) {
     logRecordingRequest("start", source, binding, impl_->lastShortcutKey, "requested");
     std::wstring error;
     auto options=recordingOptions();
+    const auto savedBefore = impl_->engine.recordingSnapshot().saved;
     if (!impl_->engine.requestRecording(options, error)) { emit notice(uiText(error), true); return false; }
+    impl_->recordingSavedBefore = savedBefore;
     impl_->activeRecordingHudMailbox.reset();
     impl_->recordingState["includeGameSubHud"]=options.includeOverlays;
     // Shown at once; the poll fills in the file and the counters.
@@ -230,7 +232,7 @@ QJsonObject QmlPlayerBridge::localCaptureControlState() const {
     // as a stop is requested, before the file is closed.
     const auto recorder = impl_->engine.recordingSnapshot();
     state.insert("recordingFinishing", recorder.finishing);
-    state.insert("recordingPath", savedRecordingPath(recorder));
+    state.insert("recordingPath", savedRecordingPath(recorder, impl_->recordingSavedBefore));
     state.insert("screenshotPath", impl_->lastScreenshot.isEmpty() ? QJsonValue() : QJsonValue(impl_->lastScreenshot));
     // Enhancement state for the control API (LocalControl.cpp). submitFps is the
     // rate frames were submitted for presentation, not the display refresh or

@@ -364,12 +364,14 @@ ControlReply QmlPlayerBridge::dispatchControlCommand(const ControlCommand& comma
         auto set = setLocalControlOption(command.name, command.option);
         if (set.result == Result::Refused && errorMessage.isEmpty() && message.isEmpty()) message = tr("引擎未接受设置，已保留原状态");
         if (set.result == Result::Invalid) { message = set.message; errorMessage.clear(); }
+        if (set.result == Result::Refused && !set.message.isEmpty()) { message = set.message; errorMessage.clear(); }
         auto reply = finish(set.result);
         reply.settings = set.settings;
         return reply;
     }
     case ControlAction::CaptureReconnect:
         // Never opens the capture card over a file or another source.
+        if (impl_->openingSource) return finish(Result::Busy);
         if (sourceKind() != QLatin1String("capture")) { message = tr("请先选择采集设备和格式"); return finish(Result::Refused); }
         veyra::log::info("local-control", "capture reconnect");
         return finish(startCaptureSession() ? Result::Accepted : Result::Refused);
@@ -414,8 +416,10 @@ QJsonObject QmlPlayerBridge::localControlPresets() const {
             {"items", items}};
 }
 
-QJsonValue savedRecordingPath(const engine::RecordingStatus& status) {
-    if (status.active || status.finishing || status.failed || status.path.empty()) return {};
+QJsonValue savedRecordingPath(const engine::RecordingStatus& status, uint64_t savedBefore) {
+    // A recording stopped before its first picture saves nothing: the recorder's path
+    // is then still the file of an earlier one.
+    if (status.active || status.finishing || status.failed || status.path.empty() || status.saved <= savedBefore) return {};
     return utf8Of(status.path);
 }
 

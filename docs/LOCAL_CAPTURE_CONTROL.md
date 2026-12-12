@@ -59,7 +59,7 @@
 | `POST` | `/control/sr/quality` | `{"value":n}` | 超分算法与档位，取值见 `sr.levels` |
 | `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | NR 层参数：`intensity`、`tone`、`structure` 为 0～1，`skin` 为 -1（自动）或 0～2；`index` 见 `nr.layers` |
 | `POST` | `/control/option` | `{"name":"…","value":…}` | 修改 `GET /control/options` 列出的一项设置 |
-| `POST` | `/control/capture/reconnect` | 空 | 重新连接采集卡，使标有 `reconnect` 的设置生效；画面和声音会中断几秒。当前来源不是采集时返回 `409` |
+| `POST` | `/control/capture/reconnect` | 空 | 重新连接采集卡，使标有 `reconnect` 的设置生效；画面和声音会中断几秒，正在进行的录制会结束。当前来源不是采集，或正在打开来源时返回 `409` |
 
 预设：`name` 为保存时的名称，是稳定的选择方式；也可以用界面显示的名称（`label`，例如英文界面的 “Balanced”），前提是当前模式中只有一个预设显示为该名称。名称区分大小写、不去除首尾空格。`index` 是本次运行中预设在库中的位置，增删预设后会变化，只用于临时操作。`GET /control/presets` 返回 `{ok, current, mode, items:[{index, name, label}]}`，`current` 为当前画面匹配的预设名，没有匹配时为 `null`。
 
@@ -84,7 +84,7 @@
 | `submitFps` | 数字或 `null` | 提交呈现的帧率；未测得时为 `null`。**不是显示器刷新率，也不是延迟** |
 | `submitFpsSource` | `"engine"`、`"xess-sdk"` 或 `null` | `xess-sdk` 表示 XeSS SDK 自行呈现时 SDK 报告的提交数（含生成帧） |
 | `recordingFinishing` | 布尔 | 录制文件仍在后台收尾 |
-| `recordingPath` | 字符串或 `null` | 最近一次录制的文件；录制中、收尾中或录制失败时为 `null` |
+| `recordingPath` | 字符串或 `null` | 最近一次录制的文件；录制中、收尾中、录制失败或没有写入任何画面时为 `null`。分成多个文件时为最后一个 |
 | `screenshotPath` | 字符串或 `null` | 最近保存的截图 |
 
 ### 性能计数
@@ -141,7 +141,22 @@
 
 `color.` 开头的名称对应调色参数。`status` 是界面在这些设置旁显示的文字（例如智能超分检测到的分辨率），只供人阅读。
 
-只能修改列出的设置：凭据、文件路径、导出、窗口和本地控制开关本身都不在其中。每项都使用界面自己的设置方法，因此界面拒绝的改动接口也会拒绝（`409`，并附原因）。范围内的值也可能被界面拒绝或调整为相近的值；返回的 `settings` 为 `{名称: 实际值}`。预设不保存音频、显示和采集设置，工具应自行记录并恢复。
+只能修改列出的设置：凭据、文件路径、导出、窗口和本地控制开关本身都不在其中。每项都使用界面自己的设置方法，因此界面拒绝的改动接口也会拒绝（`409`，并附原因）。范围内的值也可能被界面拒绝或调整为相近的值；返回的 `settings` 为 `{名称: 实际值}`，其中还包括因此一起变化的其他设置，例如开启 `fgSmooth` 会改变 `contentRate`，选择 `srTargetIndex` 会关闭 `srTargetFollowDisplay`。`color.` 参数属于界面中当前选中的调色。
+
+部分数值的范围内并非每个值都有效，无效的值返回 `409`：
+
+| 名称 | 有效值 |
+|---|---|
+| `srTargetIndex`、`dualSrTargetIndex` | 1 2K、2 4K、3 8K、4 5K、5 6K、6 7K |
+| `srPrescale` | 0～4（关闭、720p、900p、1080p、1440p）或 150～190 |
+| `dualSrQuality` | 与上面的超分取值相同 |
+| `vfgFlowResolution` | 540、720、864、1080 |
+| `vfgHighFlowResolution` | 384、416、448、480、540 |
+| `nvidiaFlowGrid` | 1、2、4 |
+
+采集设置请依次修改 `captureResolutionId`、`captureFrameRateId`、`capturePixelId`，再重新连接：选择分辨率或帧率会清除像素格式，未选择像素格式时无法连接。`captureAudioChoice` 的 `id` 是设备在列表中的位置，设备变化后请重新读取。
+
+预设保存 `audioSyncMode` 和 `audioOffsetMs`，应用备份会一并恢复；不保存其他音频设置、显示和采集设置，也不保存 `fgSmooth`、`fgAdaptive`、`pacingRepair`、`fgAntiFlicker`、`edgeAegis`、`edgeRepair`、`dlssgLite`、`vfgAutoRegulate`、`hudProtect`、`hudLock`、`dynamicHud`、`hudAllEffects`、`subtitleHold`、`nrReuseMode`、`srTargetFollowDisplay`。这些设置应由工具自行记录并恢复。
 
 ### 返回值
 
@@ -161,7 +176,7 @@
 | 415 | `unsupported_media_type` | 有请求体但不是 `application/json` |
 | 429 | `rate_limited` | 请求过快 |
 
-所有路由共用：未开启为 `404`，凭据错误或已作废为 `403`，未知路由为 `404`。HTTP 请求本身有问题时（格式错误、缺少 `Content-Length`、超过 64 KiB、超时、连接过多），在进入路由之前就返回 `400`、`411`、`413`、`408` 或 `503`，`error` 为各自的英文说明。读请求（`state`、`presets` 和 `settings` 共用，`metrics` 单独计算）至少间隔 250 毫秒，写请求至少间隔 300 毫秒，且同一时间只处理一个写请求。
+所有路由共用：未开启为 `404`，凭据错误或已作废为 `403`，未知路由为 `404`。HTTP 请求本身有问题时（格式错误、缺少 `Content-Length`、超过 64 KiB、超时、连接过多），在进入路由之前就返回 `400`、`411`、`413`、`408` 或 `503`，`error` 为各自的英文说明。读请求（`state`、`presets`、`settings` 和 `options` 共用，`metrics` 单独计算）至少间隔 250 毫秒，写请求至少间隔 300 毫秒，且同一时间只处理一个写请求。
 
 录制和截图接口沿用了 Arucious 提议的本机录制控制入口。 [PR #356](https://github.com/Likely7/Veyra-NRVideo/pull/356)
 
@@ -228,7 +243,7 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 | `POST` | `/control/sr/quality` | `{"value":n}` | SR algorithm and tier, one of the values in `sr.levels` |
 | `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | One value of an NR layer: `intensity`, `tone` and `structure` take 0 to 1, `skin` takes -1 (automatic) or 0 to 2; `index` is from `nr.layers` |
 | `POST` | `/control/option` | `{"name":"…","value":…}` | Change one of the settings `GET /control/options` lists |
-| `POST` | `/control/capture/reconnect` | empty | Connect the capture card again, so that settings marked `reconnect` take effect; picture and sound stop for a few seconds. `409` when the source is not a capture card |
+| `POST` | `/control/capture/reconnect` | empty | Connect the capture card again, so that settings marked `reconnect` take effect; picture and sound stop for a few seconds, and a running recording ends. `409` when the source is not a capture card, or while a source is opening |
 
 **Presets.**
 - `name` is the name as saved, and it is the stable selector.
@@ -262,7 +277,7 @@ The preset, FG, SR and NR fields are the current settings, which may still be be
 | `submitFps` | number or `null` | Rate frames are submitted for presentation; `null` while not measured. **Not the display refresh rate and not latency** |
 | `submitFpsSource` | `"engine"`, `"xess-sdk"` or `null` | `xess-sdk`: the XeSS SDK presents frames itself and this is its reported submit rate, generated frames included |
 | `recordingFinishing` | bool | The recording's file is still being finished in the background |
-| `recordingPath` | string or `null` | The last recording's file; `null` while recording, while the file is being finished, and after a failed recording |
+| `recordingPath` | string or `null` | The last recording's file; `null` while recording, while the file is being finished, and after a recording that failed or saved no picture. The last file when a recording was split |
 | `screenshotPath` | string or `null` | The last screenshot saved |
 
 ### Metrics
@@ -319,7 +334,22 @@ The `202`, `200` and `409 refused` replies of these five routes carry `settings`
 
 Names that start with `color.` are the color grading parameters. `status` is the text the interface shows beside these settings, such as the resolution Smart SR detected. It is meant for people.
 
-Only what is listed can be changed: credentials, file paths, exports, windows and the local control switch itself are not in it. Every item goes through the setter the interface uses, so what the interface refuses, the API refuses too (`409`, with the reason). A value within the limits can still be refused, or settle on a nearby one; `settings` in the reply is `{name: value in effect}`. Presets do not store audio, display and capture settings: a tool has to remember and restore those itself.
+Only what is listed can be changed: credentials, file paths, exports, windows and the local control switch itself are not in it. Every item goes through the setter the interface uses, so what the interface refuses, the API refuses too (`409`, with the reason). A value within the limits can still be refused, or settle on a nearby one; `settings` in the reply is `{name: value in effect}`, together with every other setting that moved with it: `fgSmooth` changes `contentRate`, for example, and choosing an `srTargetIndex` turns `srTargetFollowDisplay` off. The `color.` parameters belong to the color grade selected in the interface.
+
+Some numbers have gaps within their limits; a value in a gap gets `409`:
+
+| Name | Valid values |
+|---|---|
+| `srTargetIndex`, `dualSrTargetIndex` | 1 2K, 2 4K, 3 8K, 4 5K, 5 6K, 6 7K |
+| `srPrescale` | 0 to 4 (off, 720p, 900p, 1080p, 1440p) or 150 to 190 |
+| `dualSrQuality` | The SR values above |
+| `vfgFlowResolution` | 540, 720, 864, 1080 |
+| `vfgHighFlowResolution` | 384, 416, 448, 480, 540 |
+| `nvidiaFlowGrid` | 1, 2, 4 |
+
+Change capture settings in the order `captureResolutionId`, `captureFrameRateId`, `capturePixelId`, then reconnect: choosing a resolution or frame rate clears the pixel format, and without one the card does not connect. The `id`s of `captureAudioChoice` are positions in the device list; read them again when devices change.
+
+Presets store `audioSyncMode` and `audioOffsetMs`, so applying a backup brings those back. They do not store the other audio settings, display and capture settings, `fgSmooth`, `fgAdaptive`, `pacingRepair`, `fgAntiFlicker`, `edgeAegis`, `edgeRepair`, `dlssgLite`, `vfgAutoRegulate`, `hudProtect`, `hudLock`, `dynamicHud`, `hudAllEffects`, `subtitleHold`, `nrReuseMode` and `srTargetFollowDisplay`: a tool has to remember and restore those itself.
 
 ### Replies
 
@@ -342,7 +372,7 @@ The capture routes keep their original error replies (`capture busy`, `capture u
 On every route, control off gives `404`, a wrong or revoked credential gives `403`, and an unknown route gives `404`. A request that is broken at the HTTP level (malformed, no `Content-Length`, over 64 KiB, timed out, too many connections) gets `400`, `411`, `413`, `408` or `503` before any route is looked at, with its own English text in `error`.
 
 Rate limits:
-- reads (`state`, `presets` and `settings` share one limiter, `metrics` has its own): at least 250 ms apart;
+- reads (`state`, `presets`, `settings` and `options` share one limiter, `metrics` has its own): at least 250 ms apart;
 - writes: at least 300 ms apart, and only one write is handled at a time.
 
 The capture routes follow the local recording control entry point proposed by Arucious. [PR #356](https://github.com/Likely7/Veyra-NRVideo/pull/356)

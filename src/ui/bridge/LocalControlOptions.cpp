@@ -16,6 +16,7 @@
 #include <cmath>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <optional>
 
 namespace veyra::ui {
@@ -103,7 +104,8 @@ constexpr Option kOptions[] = {
     {"captureAudioChannels", "capture", 0, 0, "captureAudioLayouts", true},
     {"captureAudioIngress", "capture", 0, 2, nullptr, true},
 };
-constexpr QLatin1String colorPrefix("color."), audioOutput("audioOutput");
+constexpr QLatin1String colorPrefix("color."), audioOutput("audioOutput"), contentRateKey("contentRate");
+constexpr int automaticCaptureAudio = std::numeric_limits<int>::min();  // 自动 in captureAudioInputs()
 
 // 0.35f as 0.35; everything else as it is.
 QJsonValue json(const QVariant& value) {
@@ -118,6 +120,11 @@ const char* typeName(const QVariant& value) {
     default: return "number";
     }
 }
+// setProperty on another name would add a dynamic property and change nothing.
+bool writable(const QObject& bridge, const char* name) {
+    const int index = bridge.metaObject()->indexOfProperty(name);
+    return index >= 0 && bridge.metaObject()->property(index).isWritable();
+}
 bool takes(const QVariantList& choices, const QString& value) {
     return std::any_of(choices.begin(), choices.end(), [&](const QVariant& entry) {
         const auto choice = entry.toMap();
@@ -131,16 +138,18 @@ std::optional<QVariant> fitted(const QJsonValue& value, const QVariant& current,
     case QMetaType::QString: if (!value.isString()) return std::nullopt; break;
     default:
         if (!value.isDouble() || !std::isfinite(value.toDouble())) return std::nullopt;
-        if (current.typeId() == QMetaType::Int && (std::trunc(value.toDouble()) != value.toDouble() || std::abs(value.toDouble()) > 2147483647.0)) return std::nullopt;
+        if (current.typeId() == QMetaType::Int && (std::trunc(value.toDouble()) != value.toDouble() || value.toDouble() < -2147483648.0 || value.toDouble() > 2147483647.0)) return std::nullopt;
     }
     QVariant result = current.typeId() == QMetaType::QString ? QVariant(value.toString())
                       : current.typeId() == QMetaType::Int ? QVariant(int(value.toDouble())) : QVariant(value.toDouble());
+    if (result == current) return result;  // also a saved device that is not connected now
     if (choices ? !takes(*choices, result.toString()) : value.toDouble() < low || value.toDouble() > high) return std::nullopt;
     return result;
 }
 }  // namespace
 
-QJsonObject QmlPlayerBridge::localControlOptions() const {
+QJsonObject QmlPlayerBridge::localControlOptions() {
+    refreshAudioDevices();  // otherwise read only when the audio dialog opens
     QJsonArray items;
     const auto add = [&](const QString& name, const char* group, const QVariant& value, const QVariantList* choices, double low, double high, bool reconnect) {
         QJsonObject item{{"name", name}, {"group", QLatin1String(group)}, {"type", QLatin1String(typeName(value))}, {"value", json(value)}, {"reconnect", reconnect}};
@@ -160,6 +169,7 @@ QJsonObject QmlPlayerBridge::localControlOptions() const {
         items.append(item);
     };
     for (const auto& option : kOptions) {
+        if (!writable(*this, option.name)) continue;
         const auto list = option.choices ? property(option.choices).toList() : QVariantList{};
         add(QLatin1String(option.name), option.group, property(option.name), option.choices ? &list : nullptr, option.low, option.high, option.reconnect);
     }
@@ -177,7 +187,7 @@ QJsonObject QmlPlayerBridge::localControlOptions() const {
 
 // Called by dispatchControlCommand, which collects the notices a setter shows.
 ControlReply QmlPlayerBridge::setLocalControlOption(const QString& name, const QJsonValue& value) {
-    const auto* option = std::find_if(std::begin(kOptions), std::end(kOptions), [&](const Option& o) { return name == QLatin1String(o.name); });
+    const auto* option = std::find_if(std::begin(kOptions), std::end(kOptions), [&](const Option& o) { return name == QLatin1String(o.name) && writable(*this, o.name); });
     const QString color = name.startsWith(colorPrefix) ? name.mid(colorPrefix.size()) : QString();
     const bool output = name == audioOutput;
     double low = 0, high = 0;
@@ -186,6 +196,7 @@ ControlReply QmlPlayerBridge::setLocalControlOption(const QString& name, const Q
         low = option->low; high = option->high;
         if (option->choices) choices = property(option->choices).toList();
     } else if (output) {
+        refreshAudioDevices();
         choices = audioDevices();
     } else {
         const auto all = colourParameters();
@@ -197,16 +208,56 @@ ControlReply QmlPlayerBridge::setLocalControlOption(const QString& name, const Q
     const auto current = [&]() -> QVariant {
         return output ? QVariant(impl_->prefString("audioDevice")) : color.isEmpty() ? property(option->name) : QVariant(colourParameter(color));
     };
-    const auto before = json(current());
     const auto target = fitted(value, current(), listed ? &choices : nullptr, low, high);
     if (!target) return {CaptureControlResult::Invalid, QStringLiteral("the value does not fit this option")};
-    const auto reply = [&](CaptureControlResult result) { return ControlReply{result, {}, QJsonObject{{name, json(current())}}}; };
-    if (json(*target) == before) return reply(CaptureControlResult::Unchanged);
+    // Every value, so that the reply can name what this one moved: smooth FG sets the
+    // content rate, a capture resolution clears the pixel format.
+    const auto all = [&] {
+        QJsonObject values{{contentRateKey, contentRate()}, {audioOutput, impl_->prefString("audioDevice")}};
+        for (const auto& o : kOptions)
+            if (writable(*this, o.name)) values.insert(QLatin1String(o.name), json(property(o.name)));
+        for (const auto& entry : colourParameters()) {
+            const auto parameter = entry.toMap().value("name").toString();
+            values.insert(colorPrefix + parameter, json(colourParameter(parameter)));
+        }
+        return values;
+    };
+    const auto before = all();
+    const auto reply = [&](CaptureControlResult result, const QString& message = {}) {
+        const auto after = all();
+        QJsonObject changed{{name, after.value(name)}};
+        for (auto it = after.begin(); it != after.end(); ++it)
+            if (it.value() != before.value(it.key())) changed.insert(it.key(), it.value());
+        return ControlReply{result, message, changed};
+    };
+    const auto wanted = json(*target);
+    // Following the display would set the target back: choosing one ends it, as in the interface.
+    const bool unfollow = name == QLatin1String("srTargetIndex") && srTargetFollowDisplay();
+    if (!unfollow && wanted == before.value(name)) return reply(CaptureControlResult::Unchanged);
+    // What the interface greys out. Switching off always works.
+    if (name == QLatin1String("dlssgLite") && target->toBool() && !dlssgLiteAvailable()) return reply(CaptureControlResult::Refused, dlssgLiteHint());
+    if (name == QLatin1String("variableRefresh") && target->toBool() && vrrState() < 2) return reply(CaptureControlResult::Refused, vrrHint());
+    if (name == QLatin1String("vfgPerfOptimized") && (vfgPerfOptimizedLocked() || (target->toBool() && !vfgPerfOptimizedAvailable()))) return reply(CaptureControlResult::Refused);
+    // These backends estimate motion themselves; the setter would store a value nobody sees.
+    if (name == QLatin1String("fgMotionSource") && !engine::motionUsesFlow(engine::MotionSource::OpticalFlow, settings().frameGenerationBackend))
+        return reply(CaptureControlResult::Refused);
+    if (unfollow) {
+        setSrTargetFollowDisplay(false);
+        if (srTargetFollowDisplay()) return reply(CaptureControlResult::Refused);
+    }
     if (output) setPreference(QStringLiteral("audioDevice"), *target);
     else if (color.isEmpty()) setProperty(option->name, *target);
     else setColourParameter(color, target->toDouble());
-    // A setter may settle on a nearby value; the reply has the one in effect.
-    if (json(current()) == before) return reply(CaptureControlResult::Refused);
+    // A setter may settle on a nearby value; the reply has the one in effect. 自动 settles on
+    // the input it found, which can be the one already in use.
+    const auto now = json(current());
+    const bool automatic = name == QLatin1String("captureAudioChoice") && target->toInt() == automaticCaptureAudio;
+    if (now == before.value(name) && now != wanted) {
+        if (!automatic) return reply(CaptureControlResult::Refused);
+        auto result = reply(CaptureControlResult::Unchanged);
+        if (result.settings.size() > 1) result.result = CaptureControlResult::Accepted;
+        return result;
+    }
     veyra::log::info("local-control", std::format("option {}", name.toStdString()));
     return reply(CaptureControlResult::Accepted);
 }

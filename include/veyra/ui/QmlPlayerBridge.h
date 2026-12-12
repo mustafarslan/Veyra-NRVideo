@@ -1922,7 +1922,7 @@ private:
     QJsonObject localControlPresets() const;
     QJsonObject localControlMetrics() const;
     QJsonObject localControlSettings() const;
-    QJsonObject localControlOptions() const;
+    QJsonObject localControlOptions();
     ControlReply setLocalControlOption(const QString& name, const QJsonValue& value);
     // The preset the live chain matches, or empty (currentPresetName() then says 自定义).
     QString matchedPresetName() const;
