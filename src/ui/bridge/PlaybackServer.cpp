@@ -51,7 +51,7 @@ bool validHeaderName(const QByteArray& name) {
 // Each control write route and the only body it accepts. The capture routes keep
 // their original 128-byte limit and replies; the other routes allow 512 bytes
 // (a preset name of up to 256 characters, as long as the UTF-8 body fits).
-enum class Schema { Empty, Preset, Enabled, Multiplier, Mode, Backend, FgQuality, ContentRate, SrQuality, NrLayer };
+enum class Schema { Empty, Preset, Enabled, Multiplier, Mode, Backend, FgQuality, ContentRate, SrQuality, NrLayer, Backup };
 struct ControlRoute {
     const char* path;
     ControlAction action;
@@ -79,6 +79,8 @@ constexpr ControlRoute controlRoutes[] = {
     {"/control/content-rate", ControlAction::ContentRateSet, Schema::ContentRate, false},
     {"/control/sr/quality", ControlAction::SrQualitySet, Schema::SrQuality, false},
     {"/control/nr/layer", ControlAction::NrLayerSet, Schema::NrLayer, false},
+    {"/control/preset/save", ControlAction::PresetSave, Schema::Backup, false},
+    {"/control/preset/delete", ControlAction::PresetDelete, Schema::Backup, false},
 };
 
 // A JSON number that is a whole number in [low, high]; true, "1" and 1.5 are not.
@@ -88,6 +90,10 @@ bool wholeNumber(const QJsonValue& value, int low, int high, int& out) {
     if (!std::isfinite(number) || std::trunc(number) != number || number < low || number > high) return false;
     out = int(number);
     return true;
+}
+
+bool hasControlCharacter(const QString& text) {
+    return std::any_of(text.begin(), text.end(), [](QChar c) { return c.unicode() < 0x20 || c.unicode() == 0x7f; });
 }
 
 // The object has exactly these keys: unknown fields are refused, not ignored.
@@ -113,8 +119,7 @@ const char* parseParameters(Schema schema, const QJsonObject& body, ControlComma
             const auto value = body.value(QLatin1String("name"));
             if (!value.isString()) return "name must be a string";
             const auto name = value.toString();  // as saved: not trimmed
-            const bool control = std::any_of(name.begin(), name.end(), [](QChar c) { return c.unicode() < 0x20 || c.unicode() == 0x7f; });
-            if (name.isEmpty() || name.size() > presetNameLimit || control) return "invalid preset name";
+            if (name.isEmpty() || name.size() > presetNameLimit || hasControlCharacter(name)) return "invalid preset name";
             command.index = -1;
             command.name = name;
             return nullptr;
@@ -134,6 +139,10 @@ const char* parseParameters(Schema schema, const QJsonObject& body, ControlComma
     case Schema::Backend:
         command.name = body.value(QLatin1String("name")).toString();
         return onlyKeys(body, {QLatin1String("name")}) && !command.name.isEmpty() ? nullptr : "expected {\"name\":\"<backend>\"}";
+    case Schema::Backup:
+        command.name = body.value(QLatin1String("name")).toString();
+        return onlyKeys(body, {QLatin1String("name")}) && isBackupPresetName(command.name)
+                   ? nullptr : "name must start with \"api-backup \", have at most 48 characters and not end in a space";
     case Schema::FgQuality:
         return onlyValue(body, 0, 5, command.value) ? nullptr : "expected {\"value\":0..5}";
     case Schema::ContentRate:
@@ -169,6 +178,11 @@ QByteArray errorBody(const char* error, const QString& message = {}, const QJson
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 }
+bool isBackupPresetName(const QString& name) {
+    constexpr QLatin1String prefix("api-backup ");
+    return name.startsWith(prefix) && name.size() > prefix.size() && name.size() <= 48 && !name.endsWith(u' ') && !hasControlCharacter(name);
+}
+
 PlaybackServer::PlaybackServer(PlayHandler handler,QObject* parent)
     :QObject(parent),handler_(std::move(handler)){
     server_.setMaxPendingConnections(32);

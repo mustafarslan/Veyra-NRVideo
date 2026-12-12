@@ -43,6 +43,8 @@
 | `POST` | `/control/replay/save` | 空 | 写入现有即时回放缓冲，需先在软件开启即时回放 |
 | `POST` | `/control/preset` | `{"index":n}` 或 `{"name":"…"}` | 应用预设；选中当前预设会重新应用（与在列表中点击相同） |
 | `POST` | `/control/preset/next`、`/control/preset/prev` | 空 | 切换到当前模式的下一个/上一个预设（同快捷键） |
+| `POST` | `/control/preset/save` | `{"name":"api-backup …"}` | 将当前设置另存为备份预设（全部内容，当前模式）。只接受以 `api-backup ` 开头的名称；同名预设已存在时返回 `409`，从不覆盖 |
+| `POST` | `/control/preset/delete` | `{"name":"api-backup …"}` | 删除备份预设，两种模式均可；同样只接受以 `api-backup ` 开头的名称 |
 | `POST` | `/control/fg` | `{"enabled":true\|false}` | 补帧开/关 |
 | `POST` | `/control/fg/multiplier` | `{"value":n}` | 设置补帧倍率，必须是当前后端提供的倍率（见 `fgMultiplierChoices`）；补帧关闭时拒绝，不会自动开启补帧 |
 | `POST` | `/control/fg/multiplier/next` | 空 | 下一个补帧倍率（同快捷键） |
@@ -57,6 +59,8 @@
 | `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | NR 层参数：`intensity`、`tone`、`structure` 为 0～1，`skin` 为 -1（自动）或 0～2；`index` 见 `nr.layers` |
 
 预设：`name` 为保存时的名称，是稳定的选择方式；也可以用界面显示的名称（`label`，例如英文界面的 “Balanced”），前提是当前模式中只有一个预设显示为该名称。名称区分大小写、不去除首尾空格。`index` 是本次运行中预设在库中的位置，增删预设后会变化，只用于临时操作。`GET /control/presets` 返回 `{ok, current, mode, items:[{index, name, label}]}`，`current` 为当前画面匹配的预设名，没有匹配时为 `null`。
+
+备份预设：供工具在改动设置之前保存、之后用 `/control/preset` 恢复，用完删除。名称为 `api-backup ` 加至少一个字符，总长不超过 48，末尾不能是空格，按保存时的名称精确匹配；其他名称一律 `400`，因此无法通过接口覆盖或删除用户自己的预设。重启后仍可删除以前留下的备份。预设不保存 `fgSmooth`（补帧丝滑）：如果改动 `contentRate` 时它被关闭，恢复备份不会重新开启。若开启了“按片源自动记住预设”，应用备份会像应用其他预设一样被记为该来源的预设。
 
 每个动作都经过与界面和快捷键相同的检查：界面拒绝的操作接口同样拒绝。
 
@@ -131,7 +135,7 @@
 | 400 | `missing_parameters` | 需要参数的路由收到空请求体 |
 | 400 | `invalid_parameters` | 参数不符合格式（`message` 说明原因，英文） |
 | 400 | `invalid` | 参数格式正确但当前不可用：没有这个预设、后端不提供该倍率、没有这个后端、超分取值或 NR 层 |
-| 409 | `refused` | 软件当场拒绝（例如补帧未开启、引擎不接受该设置），`message` 为原因 |
+| 409 | `refused` | 软件当场拒绝（例如补帧未开启、引擎不接受该设置、同名预设已存在），`message` 为原因 |
 | 409 | `busy`、`unavailable` | 当前忙或不可用 |
 | 413 | `too_large` | 请求体超过 512 字节 |
 | 415 | `unsupported_media_type` | 有请求体但不是 `application/json` |
@@ -188,6 +192,8 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 | `POST` | `/control/replay/save` | empty | Save the instant replay buffer (instant replay must be on) |
 | `POST` | `/control/preset` | `{"index":n}` or `{"name":"…"}` | Apply a preset. Selecting the live preset applies it again, as a click in the list does |
 | `POST` | `/control/preset/next`, `/control/preset/prev` | empty | Next or previous preset of the current mode (as the hotkey) |
+| `POST` | `/control/preset/save` | `{"name":"api-backup …"}` | Save the current settings as a backup preset (all contents, current mode). Only names starting with `api-backup ` are accepted; a name that exists gets `409` and is never overwritten |
+| `POST` | `/control/preset/delete` | `{"name":"api-backup …"}` | Delete a backup preset of either mode; the same names only |
 | `POST` | `/control/fg` | `{"enabled":true\|false}` | Frame generation on or off |
 | `POST` | `/control/fg/multiplier` | `{"value":n}` | Set the FG multiplier. It must be one the current backend offers (`fgMultiplierChoices`). Refused while FG is off; it never turns FG on |
 | `POST` | `/control/fg/multiplier/next` | empty | Next FG multiplier (as the hotkey) |
@@ -207,6 +213,12 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 - Names are case-sensitive and are not trimmed.
 - `index` is the preset's position in the library for this run. It shifts when presets are added or removed, so use it only for one-off calls.
 - `GET /control/presets` returns `{ok, current, mode, items:[{index, name, label}]}`. `current` is the preset the live chain matches, or `null` if it matches none.
+
+**Backup presets.** A tool saves one before it changes settings, brings the settings back with `/control/preset`, and deletes it when done.
+- A name is `api-backup ` and at least one more character, at most 48 in all, with no space at the end. It is matched exactly as saved. Any other name gets `400`, so the API cannot overwrite or delete a user's own preset.
+- A backup left by an earlier run can still be deleted.
+- Presets do not store `fgSmooth` (smooth FG). If changing `contentRate` turned it off, applying the backup does not turn it on again.
+- With "Remember Preset per Source Type" on, applying a backup is remembered for that source like any other preset.
 
 Every action goes through the same checks as the interface and the hotkeys: whatever the interface would refuse, the API refuses too.
 
@@ -281,7 +293,7 @@ The capture routes keep their original error replies (`capture busy`, `capture u
 | 400 | `missing_parameters` | A route that needs parameters got an empty body |
 | 400 | `invalid_parameters` | The parameters don't fit the route (`message` says why, in English) |
 | 400 | `invalid` | Well-formed but not possible now: no such preset, backend, SR value or NR layer, multiplier not offered |
-| 409 | `refused` | The app refused at once (FG is off, the engine does not accept the setting…); `message` says why |
+| 409 | `refused` | The app refused at once (FG is off, the engine does not accept the setting, a preset of that name exists…); `message` says why |
 | 409 | `busy`, `unavailable` | Busy or not available now |
 | 413 | `too_large` | Body over 512 bytes |
 | 415 | `unsupported_media_type` | A body that is not `application/json` |

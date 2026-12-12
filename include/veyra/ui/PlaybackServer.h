@@ -24,12 +24,13 @@ enum class ControlAction {
     PresetSelect, PresetNext, PresetPrev,
     FgSet, FgMultiplierSet, FgMultiplierNext,
     SrSet, NrSet, CompareSet, CompareToggle,
-    FgBackendSet, FgQualitySet, ContentRateSet, SrQualitySet, NrLayerSet
+    FgBackendSet, FgQualitySet, ContentRateSet, SrQualitySet, NrLayerSet,
+    PresetSave, PresetDelete
 };
 struct ControlCommand {
     ControlAction action = ControlAction::Screenshot;
     int index = -1;        // PresetSelect by index; -1 selects by name. NrLayerSet: chain node index
-    QString name;          // PresetSelect by name, FgBackendSet backend
+    QString name;          // PresetSelect by name, PresetSave, PresetDelete, FgBackendSet backend
     bool enabled = false;  // FgSet, SrSet, NrSet
     int value = 0;         // FgMultiplierSet multiplier, CompareSet mode, FG/SR quality, content rate
     QString key;           // NrLayerSet: intensity, tone, structure or skin
@@ -40,6 +41,11 @@ struct ControlReply {
     QString message;       // what the application told the user, if anything
     QJsonObject settings;  // the settings in effect afterwards (detail setting routes only)
 };
+
+// The only presets the control API may save or delete: "api-backup " and at least
+// one more character. At most 48 characters and no space at the end, as the preset
+// library requires. Checked by the server and again by the bridge.
+bool isBackupPresetName(const QString& name);
 
 // Local HTTP endpoint the browser extension talks to.
 //

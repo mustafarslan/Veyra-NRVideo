@@ -426,6 +426,92 @@ struct LocalControlBridgeTest {
         setNr(bridge, nr, "intensity", 1); setNr(bridge, nr, "tone", 1); setNr(bridge, nr, "structure", 1);
     }
 
+    static bool hasPreset(QmlPlayerBridge& bridge, const QString& name) {
+        for (const auto& entry : state(bridge).facade.presets().entries())
+            if (QString::fromStdWString(entry.name) == name) return true;
+        return false;
+    }
+
+    // Saves a backup, changes settings, applies the backup: all of them return.
+    static void backupRoundTrip(QmlPlayerBridge& bridge, const QString& name, int multiplier, int otherMultiplier) {
+        auto& s = state(bridge);
+        const int nr = nrLayer(bridge);
+        // The multiplier kept while FG is off travels too; with FG on it is the live one.
+        const auto setMultiplier = [&](int value) {
+            if (bridge.fgEnabled()) run(bridge, ControlAction::FgMultiplierSet, value);
+            else { s.chain.fgMultiplier = uint32_t(value); s.revalidate(true); }
+        };
+        setMultiplier(multiplier);
+        run(bridge, ControlAction::SrQualitySet, 24);  // both SR levels exist beside the runtime files
+        run(bridge, ControlAction::FgQualitySet, 2);
+        run(bridge, ControlAction::ContentRateSet, 6);
+        setNr(bridge, nr, "intensity", 0.7);
+        setNr(bridge, nr, "skin", 1.2);
+        const auto before = bridge.localControlSettings();
+        const auto chain = s.chain;
+        check(int(chain.fgMultiplier) == multiplier && before.value("contentRate").toInt() == 6, "the settings to back up are in place");
+        auto reply = run(bridge, ControlAction::PresetSave, 0, false, -1, name);
+        check(reply.result == R::Accepted && hasPreset(bridge, name) && bridge.localControlSettings() == before, "a backup preset is saved and changes nothing");
+        setMultiplier(otherMultiplier);
+        const bool srChanged = run(bridge, ControlAction::SrQualitySet, 5).result == R::Accepted;
+        std::printf("  SR level changed before the restore: %d\n", srChanged);
+        run(bridge, ControlAction::FgQualitySet, 1);
+        run(bridge, ControlAction::ContentRateSet, 0);
+        setNr(bridge, nr, "intensity", 0.2);
+        setNr(bridge, nr, "skin", -1);
+        const auto changed = bridge.localControlSettings();
+        check(int(s.chain.fgMultiplier) == otherMultiplier && changed.value("contentRate").toInt() == 0 && bridge.vfgQuality() == 1 &&
+                  changed.value("nr") != before.value("nr"),
+              "the settings are changed");
+        reply = run(bridge, ControlAction::PresetSave, 0, false, -1, name);
+        check(reply.result == R::Refused && !reply.message.isEmpty(), "saving onto an existing name is refused");
+        reply = run(bridge, ControlAction::PresetSelect, 0, false, -1, name);
+        check(reply.result == R::Accepted && bridge.localControlSettings() == before && s.chain == chain,
+              "applying the backup brings every setting back, so the refused save did not overwrite it");
+    }
+
+    static void backups(QmlPlayerBridge& bridge) {
+        allOff(bridge);
+        const auto count = [&] { return state(bridge).facade.presets().entries().size(); };
+        backupRoundTrip(bridge, "api-backup first", 3, 2);
+        const auto before = count();
+        // The bridge refuses these on its own, whatever the server let through.
+        for (const auto* name : {"LC-1", "LC-2", "api-backup ", "api-backup", ""}) {
+            check(run(bridge, ControlAction::PresetDelete, 0, false, -1, QString::fromLatin1(name)).result == R::Invalid &&
+                      run(bridge, ControlAction::PresetSave, 0, false, -1, QString::fromLatin1(name)).result == R::Invalid && count() == before,
+                  "a preset without the backup prefix can be neither deleted nor saved");
+        }
+        check(hasPreset(bridge, "LC-1") && hasPreset(bridge, "LC-2"), "the user's presets are still there");
+        check(run(bridge, ControlAction::PresetDelete, 0, false, -1, "api-backup none").result == R::Invalid && count() == before,
+              "a backup that does not exist is invalid");
+        check(run(bridge, ControlAction::PresetDelete, 0, false, -1, "api-backup first").result == R::Accepted &&
+                  !hasPreset(bridge, "api-backup first") && count() == before - 1,
+              "a backup is deleted, and only that one");
+        check(run(bridge, ControlAction::PresetSave, 0, false, -1, "api-backup earlier run").result == R::Accepted, "a backup is left for the next run");
+
+        // Node mode has presets of its own; a backup is saved and found there too.
+        bridge.setNodeMode(1);
+        check(bridge.localControlSettings().value("nodeMode").toBool(), "node mode is on");
+        check(run(bridge, ControlAction::PresetSave, 0, false, -1, "api-backup node").result == R::Accepted, "a backup is saved in node mode");
+        const auto saved = bridge.localControlSettings();
+        check(run(bridge, ControlAction::FgQualitySet, bridge.vfgQuality() == 1 ? 2 : 1).result == R::Accepted &&
+                  run(bridge, ControlAction::ContentRateSet, bridge.contentRate() == 6 ? 0 : 6).result == R::Accepted &&
+                  bridge.localControlSettings() != saved,
+              "fg quality and content rate apply in node mode");
+        check(run(bridge, ControlAction::PresetSelect, 0, false, -1, "api-backup node").result == R::Accepted && bridge.localControlSettings() == saved,
+              "and the backup brings them back");
+        bridge.setNodeMode(0);
+        check(run(bridge, ControlAction::PresetDelete, 0, false, -1, "api-backup node").result == R::Accepted && !hasPreset(bridge, "api-backup node"),
+              "a backup of the other mode can be deleted");
+    }
+
+    static void earlierBackup(QmlPlayerBridge& bridge) {
+        check(hasPreset(bridge, "api-backup earlier run"), "a backup survives a restart");
+        check(run(bridge, ControlAction::PresetDelete, 0, false, -1, "api-backup earlier run").result == R::Accepted &&
+                  !hasPreset(bridge, "api-backup earlier run") && hasPreset(bridge, "LC-1"),
+              "a backup from an earlier run can be deleted");
+    }
+
     // In the copy beside runtime files: changes that need an available backend.
     static void withRuntimes(QmlPlayerBridge& bridge) {
         const auto fg = [&] { return bridge.localControlSettings().value("fg").toObject(); };
@@ -447,6 +533,16 @@ struct LocalControlBridgeTest {
               "a backend change that lowers the multiplier says so in its reply");
         check(reply.message == QmlPlayerBridge::tr("所选补帧后端的倍率已调整为 %1X").arg(2), "with the application's notice");
         details(bridge);
+        run(bridge, ControlAction::FgBackendSet, 0, false, -1, "anr");
+        check(run(bridge, ControlAction::FgSet, 0, true).result == R::Accepted, "fg on for the backup");
+        backupRoundTrip(bridge, "api-backup fg on", 4, 3);
+        check(bridge.fgEnabled() && bridge.fgMultiplier() == 4, "the live multiplier is back");
+        // A backend change after the backup also goes back, with its multiplier.
+        run(bridge, ControlAction::FgBackendSet, 0, false, -1, "fsr3");
+        check(bridge.fgMultiplier() == 2, "the other backend lowered the multiplier");
+        check(run(bridge, ControlAction::PresetSelect, 0, false, -1, "api-backup fg on").result == R::Accepted &&
+                  bridge.fgBackendName() == "anr" && bridge.fgMultiplier() == 4,
+              "the backup brings the backend and its multiplier back");
         allOff(bridge);
     }
 
@@ -468,6 +564,16 @@ struct LocalControlBridgeTest {
               "POST /control/content-rate replies with the settings in effect");
         reply = http(server, "POST", "/control/fg/backend", R"({"name":"none"})");
         check(reply.startsWith("HTTP/1.1 400 ") && replyJson(reply).value("error").toString() == "invalid", "an unknown backend is 400");
+        reply = http(server, "POST", "/control/preset/save", R"({"name":"api-backup http"})");
+        check(reply.startsWith("HTTP/1.1 202 ") && hasPreset(bridge, "api-backup http"), "POST /control/preset/save");
+        reply = http(server, "POST", "/control/preset/save", R"({"name":"api-backup http"})");
+        check(reply.startsWith("HTTP/1.1 409 ") && replyJson(reply).value("error").toString() == "refused" &&
+                  !replyJson(reply).value("message").toString().isEmpty(),
+              "saving onto an existing backup is 409 with the reason");
+        reply = http(server, "POST", "/control/preset/delete", R"({"name":"LC-1"})");
+        check(reply.startsWith("HTTP/1.1 400 ") && hasPreset(bridge, "LC-1"), "deleting a user's preset is 400");
+        reply = http(server, "POST", "/control/preset/delete", R"({"name":"api-backup http"})");
+        check(reply.startsWith("HTTP/1.1 202 ") && !hasPreset(bridge, "api-backup http"), "POST /control/preset/delete");
         reply = http(server, "POST", "/control/preset", R"({"name":"LC-1"})");
         check(reply.startsWith("HTTP/1.1 202 ") && state(bridge).lastAppliedPresetName == L"LC-1" && !replyJson(reply).contains("settings"),
               "POST /control/preset by name");
@@ -574,6 +680,7 @@ int main(int argc, char** argv) {
         T::backends(bridge);
         T::details(bridge);
         T::overHttp(bridge, server);
+        T::backups(bridge);
         T::controlFile(bridge, server, profile);
         // Teardown removes the file (here the bridge goes first; the next block reverses it).
         server.setControlEnabled(true);
@@ -587,6 +694,7 @@ int main(int argc, char** argv) {
         auto server = std::make_unique<veyra::ui::PlaybackServer>([](const QString&) {});
         QmlPlayerBridge bridge(*engine, dataDir);
         check(bridge.preferences().value("localControlAtStartup").toBool(), "the start-up preference survives a restart");
+        T::earlierBackup(bridge);
         server->listen(0);
         bridge.attachLocalCaptureControl(*server);
         check(!QFile::exists(profile + "/control.json") && !server->controlEnabled(),

@@ -110,6 +110,8 @@ int main(int argc, char** argv) {
         {"/control/nr/layer", R"({"index":0,"key":"structure","value":1})", ControlAction::NrLayerSet, 0, {}, false, 0, "structure", 1},
         {"/control/nr/layer", R"({"index":0,"key":"skin","value":-1})", ControlAction::NrLayerSet, 0, {}, false, 0, "skin", -1},
         {"/control/nr/layer", R"({"index":0,"key":"skin","value":2})", ControlAction::NrLayerSet, 0, {}, false, 0, "skin", 2},
+        {"/control/preset/save", R"({"name":"api-backup 2026-12-12 101500"})", ControlAction::PresetSave, -1, "api-backup 2026-12-12 101500", false, 0},
+        {"/control/preset/delete", R"({"name":"api-backup x"})", ControlAction::PresetDelete, -1, "api-backup x", false, 0},
     };
     for (const auto& c : cases) {
         commands.clear();
@@ -222,10 +224,20 @@ int main(int argc, char** argv) {
         {"/control/nr/layer", R"({"index":0,"key":"skin","value":-2})"},
         {"/control/nr/layer", R"({"index":0,"key":"skin","value":2.01})"},
     };
-    for (const auto& [path, body] : invalid)
+    // Only backup names can be saved or deleted.
+    QList<std::pair<QByteArray, QByteArray>> backups;
+    for (const QByteArray path : {"/control/preset/save", "/control/preset/delete"})
+        for (const QByteArray body : {R"({"name":"My preset"})", R"({"name":""})", R"({"name":"api-backup"})", R"({"name":"api-backup "})",
+                                      R"({"name":"api-backup  "})", R"({"name":"API-backup 1"})", R"({"name":" api-backup 1"})",
+                                      R"({"name":"api-backupx1"})", R"({"name":"api-backup a\u0007"})", R"({"name":"api-backup \u0000"})",
+                                      R"({"name":"api-backup 1234567890123456789012345678901234567 x"})", R"({"name":7})", R"({"index":0})",
+                                      R"({"name":"api-backup 1","index":0})", "{}"})
+            backups.append({path, body});
+    for (const auto& [path, body] : invalid + backups)
         check(status(call("POST", path, body), 400), ("schema rejects " + path + " " + body).constData());
     check(status(call("POST", "/control/preset"), 400), "a route with parameters refuses an empty body");
     check(status(call("POST", "/control/fg"), 400), "fg refuses an empty body");
+    check(status(call("POST", "/control/preset/delete"), 400), "preset delete refuses an empty body");
     check(status(call("POST", "/control/fg", R"({"enabled":true})", {}, false), 415), "a body needs application/json");
     check(status(call("POST", "/control/preset", R"({"name":")" + QByteArray(257, 'a') + R"("})"), 400), "preset names are bounded");
     check(status(call("POST", "/control/preset", R"({"name":")" + QByteArray(256, 'a') + R"("})"), 202), "a 256-character name fits");

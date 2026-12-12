@@ -360,6 +360,27 @@ ControlReply QmlPlayerBridge::dispatchControlCommand(const ControlCommand& comma
         return setDetail([&] { return chain.nodes[size_t(command.index)].nr.model.*value; }, float(command.number),
                          [&] { setNrLayerParameter(command.index, command.key, command.number); });
     }
+    // Presets a tool saves before it changes settings, and removes afterwards. The name
+    // is checked here too: no other preset can be saved over or deleted through the API.
+    case ControlAction::PresetSave:
+        if (!isBackupPresetName(command.name)) { message = tr("预设名称非法"); return finish(Result::Invalid); }
+        // Never overwrites: the library refuses a name that exists.
+        if (!savePresetAs(command.name, int(engine::kPresetAllContent), chain.mode == engine::ChainMode::Node)) return finish(Result::Refused);
+        veyra::log::info("local-control", "backup preset saved");
+        return finish(Result::Accepted);
+    case ControlAction::PresetDelete: {
+        if (!isBackupPresetName(command.name)) { message = tr("预设名称非法"); return finish(Result::Invalid); }
+        // By the exact saved name, in either mode: the mode may have changed since the save.
+        const auto& entries = impl_->facade.presets().entries();
+        const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return utf8Of(e.name) == command.name; });
+        if (found == entries.end()) { message = tr("预设不存在"); return finish(Result::Invalid); }
+        if (!deletePreset(int(found - entries.begin()))) {
+            if (errorMessage.isEmpty()) message = uiText(impl_->facade.presets().error());
+            return finish(Result::Refused);
+        }
+        veyra::log::info("local-control", "backup preset deleted");
+        return finish(Result::Accepted);
+    }
     default:
         return finish(Result::Unavailable);
     }
