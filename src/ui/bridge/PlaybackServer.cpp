@@ -51,7 +51,7 @@ bool validHeaderName(const QByteArray& name) {
 // Each control write route and the only body it accepts. The capture routes keep
 // their original 128-byte limit and replies; the other routes allow 512 bytes
 // (a preset name of up to 256 characters, as long as the UTF-8 body fits).
-enum class Schema { Empty, Preset, Enabled, Multiplier, Mode, Backend, FgQuality, ContentRate, SrQuality, NrLayer, Backup };
+enum class Schema { Empty, Preset, Enabled, Multiplier, Mode, Backend, FgQuality, ContentRate, SrQuality, NrLayer, Backup, Option };
 struct ControlRoute {
     const char* path;
     ControlAction action;
@@ -81,6 +81,8 @@ constexpr ControlRoute controlRoutes[] = {
     {"/control/nr/layer", ControlAction::NrLayerSet, Schema::NrLayer, false},
     {"/control/preset/save", ControlAction::PresetSave, Schema::Backup, false},
     {"/control/preset/delete", ControlAction::PresetDelete, Schema::Backup, false},
+    {"/control/option", ControlAction::OptionSet, Schema::Option, false},
+    {"/control/capture/reconnect", ControlAction::CaptureReconnect, Schema::Empty, false},
 };
 
 // A JSON number that is a whole number in [low, high]; true, "1" and 1.5 are not.
@@ -149,6 +151,14 @@ const char* parseParameters(Schema schema, const QJsonObject& body, ControlComma
         return onlyValue(body, 0, 6, command.value) ? nullptr : "expected {\"value\":0..6}";
     case Schema::SrQuality:  // which levels exist is the application's to say
         return onlyValue(body, 0, 1000, command.value) ? nullptr : "expected {\"value\":<whole number>}";
+    case Schema::Option: {  // which options exist and what they take is the application's to say
+        if (!onlyKeys(body, {QLatin1String("name"), QLatin1String("value")})) return "expected exactly name and value";
+        command.name = body.value(QLatin1String("name")).toString();
+        if (command.name.isEmpty() || command.name.size() > 64 || hasControlCharacter(command.name)) return "invalid option name";
+        command.option = body.value(QLatin1String("value"));
+        const bool number = command.option.isDouble() && std::isfinite(command.option.toDouble());
+        return number || command.option.isBool() || command.option.isString() ? nullptr : "value must be true, false, a number or a string";
+    }
     case Schema::NrLayer: {
         if (!onlyKeys(body, {QLatin1String("index"), QLatin1String("key"), QLatin1String("value")}))
             return "expected exactly index, key and value";
@@ -206,18 +216,20 @@ void PlaybackServer::setControlHandlers(ControlHandler control, StateHandler sta
     presets_ = nullptr;
     metrics_ = nullptr;
     settings_ = nullptr;
+    options_ = nullptr;
     captureOnly_ = true;
     emit controlChanged();
 }
 
 void PlaybackServer::setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics,
-                                        StateHandler settings) {
+                                        StateHandler settings, StateHandler options) {
     setControlEnabled(false);
     command_ = std::move(command);
     state_ = std::move(state);
     presets_ = std::move(presets);
     metrics_ = std::move(metrics);
     settings_ = std::move(settings);
+    options_ = std::move(options);
     captureOnly_ = false;
     emit controlChanged();
 }
@@ -332,7 +344,8 @@ void PlaybackServer::handleControl(QTcpSocket* socket, const QByteArray& method,
     const bool presetsRead = path == "/control/presets" && !captureOnly_ && presets_;
     const bool metricsRead = path == "/control/metrics" && !captureOnly_ && metrics_;
     const bool settingsRead = path == "/control/settings" && !captureOnly_ && settings_;
-    if (method == "GET" && (path == "/control/state" || presetsRead || metricsRead || settingsRead)) {
+    const bool optionsRead = path == "/control/options" && !captureOnly_ && options_;
+    if (method == "GET" && (path == "/control/state" || presetsRead || metricsRead || settingsRead || optionsRead)) {
         if (!body.isEmpty()) { respond(socket, 400, R"({"ok":false,"error":"unexpected body"})"); return; }
         auto& lastRead = metricsRead ? lastMetricsRead_ : lastControlRead_;
         if (lastRead.isValid() && lastRead.elapsed() < 250) {
@@ -340,7 +353,7 @@ void PlaybackServer::handleControl(QTcpSocket* socket, const QByteArray& method,
             return;
         }
         lastRead.start();
-        auto state = metricsRead ? metrics_() : settingsRead ? settings_() : presetsRead ? presets_() : state_();
+        auto state = metricsRead ? metrics_() : settingsRead ? settings_() : optionsRead ? options_() : presetsRead ? presets_() : state_();
         state.insert("ok", true);
         respond(socket, 200, QJsonDocument(state).toJson(QJsonDocument::Compact));
         return;

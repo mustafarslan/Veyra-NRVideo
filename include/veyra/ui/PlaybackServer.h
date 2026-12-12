@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QElapsedTimer>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QTcpServer>
 #include <functional>
 
@@ -25,7 +26,8 @@ enum class ControlAction {
     FgSet, FgMultiplierSet, FgMultiplierNext,
     SrSet, NrSet, CompareSet, CompareToggle,
     FgBackendSet, FgQualitySet, ContentRateSet, SrQualitySet, NrLayerSet,
-    PresetSave, PresetDelete
+    PresetSave, PresetDelete,
+    OptionSet, CaptureReconnect
 };
 struct ControlCommand {
     ControlAction action = ControlAction::Screenshot;
@@ -35,6 +37,7 @@ struct ControlCommand {
     int value = 0;         // FgMultiplierSet multiplier, CompareSet mode, FG/SR quality, content rate
     QString key;           // NrLayerSet: intensity, tone, structure or skin
     double number = 0;     // NrLayerSet value
+    QJsonValue option;     // OptionSet value: a bool, number or string
 };
 struct ControlReply {
     CaptureControlResult result = CaptureControlResult::Unavailable;
@@ -74,9 +77,9 @@ public:
     // Capture routes only (screenshot, record, replay); the other control routes answer 404.
     void setControlHandlers(ControlHandler control, StateHandler state);
     // Every control route. `presets` answers GET /control/presets, `metrics` GET /control/metrics
-    // and `settings` GET /control/settings (404 without a handler).
+    // `settings` GET /control/settings and `options` GET /control/options (404 without a handler).
     void setCommandHandlers(CommandHandler command, StateHandler state, ListHandler presets, StateHandler metrics = {},
-                            StateHandler settings = {});
+                            StateHandler settings = {}, StateHandler options = {});
     bool setControlEnabled(bool enabled);
     bool controlAvailable() const { return server_.isListening() && command_ && state_; }
     bool controlEnabled() const { return !controlToken_.isEmpty(); }
@@ -100,6 +103,7 @@ private:
     ListHandler presets_;
     StateHandler metrics_;
     StateHandler settings_;
+    StateHandler options_;
     bool captureOnly_ = false;
     QByteArray controlToken_;
     quint64 controlGeneration_ = 0;

@@ -360,6 +360,19 @@ ControlReply QmlPlayerBridge::dispatchControlCommand(const ControlCommand& comma
         return setDetail([&] { return chain.nodes[size_t(command.index)].nr.model.*value; }, float(command.number),
                          [&] { setNrLayerParameter(command.index, command.key, command.number); });
     }
+    case ControlAction::OptionSet: {
+        auto set = setLocalControlOption(command.name, command.option);
+        if (set.result == Result::Refused && errorMessage.isEmpty() && message.isEmpty()) message = tr("引擎未接受设置，已保留原状态");
+        if (set.result == Result::Invalid) { message = set.message; errorMessage.clear(); }
+        auto reply = finish(set.result);
+        reply.settings = set.settings;
+        return reply;
+    }
+    case ControlAction::CaptureReconnect:
+        // Never opens the capture card over a file or another source.
+        if (sourceKind() != QLatin1String("capture")) { message = tr("请先选择采集设备和格式"); return finish(Result::Refused); }
+        veyra::log::info("local-control", "capture reconnect");
+        return finish(startCaptureSession() ? Result::Accepted : Result::Refused);
     // Presets a tool saves before it changes settings, and removes afterwards. The name
     // is checked here too: no other preset can be saved over or deleted through the API.
     case ControlAction::PresetSave:

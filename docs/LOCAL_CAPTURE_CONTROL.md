@@ -37,6 +37,7 @@
 | `GET` | `/control/presets` | 无 | 当前模式（列表/节点）的预设 |
 | `GET` | `/control/metrics` | 无 | 性能计数（见下文） |
 | `GET` | `/control/settings` | 无 | 补帧、超分、NR 的详细设置与可用项（见下文） |
+| `GET` | `/control/options` | 无 | 其他画面、颜色、HDR、音频、显示和采集设置（见下文） |
 | `POST` | `/control/screenshot` | 空 | 按现有截图设置保存当前画面 |
 | `POST` | `/control/record/start` | 空 | 按现有录制设置开始录制 |
 | `POST` | `/control/record/stop` | 空 | 停止录制并交给录制器收尾 |
@@ -57,6 +58,8 @@
 | `POST` | `/control/content-rate` | `{"value":0..6}` | 去除重复帧：0 关闭、1 自动、5 为 60→30（兼容自动去重）、6 为 60→30；旧值 2～4 按 1 处理 |
 | `POST` | `/control/sr/quality` | `{"value":n}` | 超分算法与档位，取值见 `sr.levels` |
 | `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | NR 层参数：`intensity`、`tone`、`structure` 为 0～1，`skin` 为 -1（自动）或 0～2；`index` 见 `nr.layers` |
+| `POST` | `/control/option` | `{"name":"…","value":…}` | 修改 `GET /control/options` 列出的一项设置 |
+| `POST` | `/control/capture/reconnect` | 空 | 重新连接采集卡，使标有 `reconnect` 的设置生效；画面和声音会中断几秒。当前来源不是采集时返回 `409` |
 
 预设：`name` 为保存时的名称，是稳定的选择方式；也可以用界面显示的名称（`label`，例如英文界面的 “Balanced”），前提是当前模式中只有一个预设显示为该名称。名称区分大小写、不去除首尾空格。`index` 是本次运行中预设在库中的位置，增删预设后会变化，只用于临时操作。`GET /control/presets` 返回 `{ok, current, mode, items:[{index, name, label}]}`，`current` 为当前画面匹配的预设名，没有匹配时为 `null`。
 
@@ -123,11 +126,28 @@
 
 这五个设置路由的 `202`、`200` 和 `409 refused` 返回带有 `settings`：动作之后的全部设置，格式同上。改一项可能带动另一项：切换后端可能降低补帧倍率，切换去除重复帧可能关闭补帧丝滑。
 
+### 其他设置
+
+`GET /control/options` 返回 `{ok, items, status}`。`items` 中每一项：
+
+| 字段 | 含义 |
+|---|---|
+| `name`、`value` | 名称和当前值 |
+| `group` | `sharpness`、`sr`、`nr`、`fg`、`color`、`hdr`、`audio`、`display`、`capture` |
+| `type` | `bool`、`int`、`number` 或 `string` |
+| `min`、`max` | 数值范围（没有 `choices` 时） |
+| `choices` | 可选项 `{id, label}`；只接受其中的 `id`。`label` 使用界面语言 |
+| `reconnect` | 重新连接采集卡后才生效 |
+
+`color.` 开头的名称对应调色参数。`status` 是界面在这些设置旁显示的文字（例如智能超分检测到的分辨率），只供人阅读。
+
+只能修改列出的设置：凭据、文件路径、导出、窗口和本地控制开关本身都不在其中。每项都使用界面自己的设置方法，因此界面拒绝的改动接口也会拒绝（`409`，并附原因）。范围内的值也可能被界面拒绝或调整为相近的值；返回的 `settings` 为 `{名称: 实际值}`。预设不保存音频、显示和采集设置，工具应自行记录并恢复。
+
 ### 返回值
 
 `202 accepted` 表示软件已接受动作：录制和截图文件随后写入，预设、补帧、超分和 NR 设置随后应用。如果引擎之后无法应用某项设置，Veyra 会恢复之前的设置或关闭该效果。`GET /control/state` 反映的是界面中的设置，而不是引擎的实际运行状态：它通常会随之更新，但并非总是如此（例如叠加多层 NR 时，`nrEnabled` 可能仍为 `true`）。`200 unchanged` 表示已经是该状态。新路由的成功返回可能带 `message`：界面提示的文字，使用界面语言，只供人阅读，不要用程序解析。
 
-录制和截图路由的错误返回与以前完全相同（`capture busy`、`capture unavailable` 等）；`GET /control/presets` 和 `GET /control/settings` 与 `GET /control/state` 相同（带请求体为 `400 unexpected body`，过快为 `429 state rate limit`）。请求本身有效并通过凭据检查后，新增写路由的 `error` 只会是以下代码之一：
+录制和截图路由的错误返回与以前完全相同（`capture busy`、`capture unavailable` 等）；`GET /control/presets`、`GET /control/settings` 和 `GET /control/options` 与 `GET /control/state` 相同（带请求体为 `400 unexpected body`，过快为 `429 state rate limit`）。请求本身有效并通过凭据检查后，新增写路由的 `error` 只会是以下代码之一：
 
 | 状态码 | `error` | 含义 |
 |---|---|---|
@@ -186,6 +206,7 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 | `GET` | `/control/presets` | none | Presets of the current mode (list or node) |
 | `GET` | `/control/metrics` | none | Performance counters (below) |
 | `GET` | `/control/settings` | none | Detailed FG, SR and NR settings and what is available (below) |
+| `GET` | `/control/options` | none | The other picture, color, HDR, audio, display and capture settings (below) |
 | `POST` | `/control/screenshot` | empty | Save a screenshot with the current screenshot settings |
 | `POST` | `/control/record/start` | empty | Start recording with the current recording settings |
 | `POST` | `/control/record/stop` | empty | Stop recording; the recorder finishes the file |
@@ -206,6 +227,8 @@ Writes: routes without parameters take an empty body or `{}` with `Content-Type:
 | `POST` | `/control/content-rate` | `{"value":0..6}` | Duplicate frame removal: 0 off, 1 automatic, 5 60→30 (works with automatic removal), 6 60→30; the retired values 2 to 4 mean 1 |
 | `POST` | `/control/sr/quality` | `{"value":n}` | SR algorithm and tier, one of the values in `sr.levels` |
 | `POST` | `/control/nr/layer` | `{"index":n,"key":"…","value":x}` | One value of an NR layer: `intensity`, `tone` and `structure` take 0 to 1, `skin` takes -1 (automatic) or 0 to 2; `index` is from `nr.layers` |
+| `POST` | `/control/option` | `{"name":"…","value":…}` | Change one of the settings `GET /control/options` lists |
+| `POST` | `/control/capture/reconnect` | empty | Connect the capture card again, so that settings marked `reconnect` take effect; picture and sound stop for a few seconds. `409` when the source is not a capture card |
 
 **Presets.**
 - `name` is the name as saved, and it is the stable selector.
@@ -262,7 +285,7 @@ Totals belong to the current session and can restart when the source changes or 
 
 ### Detailed settings
 
-`GET /control/settings` is read-only. It returns the values the last five routes above change, what can be chosen on this computer, and a few read-only values:
+`GET /control/settings` is read-only. It returns the values the five FG, SR and NR detail routes above change, what can be chosen on this computer, and a few read-only values:
 
 | Field | Meaning |
 |---|---|
@@ -281,11 +304,28 @@ SR values: 0 DLSS SR; 1 to 4 RTX Video SR standard (low, medium, high, ultra); 5
 
 The `202`, `200` and `409 refused` replies of these five routes carry `settings`: all the settings after the action, in the same format. One change can move another: a new backend can lower the multiplier, and a new duplicate removal mode can turn smooth FG off.
 
+### Other settings
+
+`GET /control/options` returns `{ok, items, status}`. Each of `items` has:
+
+| Field | Meaning |
+|---|---|
+| `name`, `value` | Its name and current value |
+| `group` | `sharpness`, `sr`, `nr`, `fg`, `color`, `hdr`, `audio`, `display` or `capture` |
+| `type` | `bool`, `int`, `number` or `string` |
+| `min`, `max` | Limits of a number (when there are no `choices`) |
+| `choices` | What can be chosen, as `{id, label}`; only these `id`s are accepted. `label` is in the interface language |
+| `reconnect` | Takes effect only after the capture card is connected again |
+
+Names that start with `color.` are the color grading parameters. `status` is the text the interface shows beside these settings, such as the resolution Smart SR detected. It is meant for people.
+
+Only what is listed can be changed: credentials, file paths, exports, windows and the local control switch itself are not in it. Every item goes through the setter the interface uses, so what the interface refuses, the API refuses too (`409`, with the reason). A value within the limits can still be refused, or settle on a nearby one; `settings` in the reply is `{name: value in effect}`. Presets do not store audio, display and capture settings: a tool has to remember and restore those itself.
+
 ### Replies
 
 `202 accepted`: the app took the action. Capture files are written, and preset, FG, SR and NR settings are applied, afterwards. If the engine then cannot apply a setting, Veyra restores the previous one or turns the effect off. `GET /control/state` reports the settings shown in the interface, not what the engine is running: it usually follows, but not always (with several NR layers, for example, `nrEnabled` can stay `true`). `200 unchanged`: it was already so. Replies of the new routes may carry `message`, the text of the in-app notice in the interface language. It is meant for people; don't parse it.
 
-The capture routes keep their original error replies (`capture busy`, `capture unavailable`, …), and `GET /control/presets` and `GET /control/settings` answer like `GET /control/state` (`400 unexpected body` for a body, `429 state rate limit` when too fast). Once a request is valid HTTP and has passed the credential check, `error` on the new write routes is one of:
+The capture routes keep their original error replies (`capture busy`, `capture unavailable`, …), and `GET /control/presets`, `GET /control/settings` and `GET /control/options` answer like `GET /control/state` (`400 unexpected body` for a body, `429 state rate limit` when too fast). Once a request is valid HTTP and has passed the credential check, `error` on the new write routes is one of:
 
 | Status | `error` | Meaning |
 |---|---|---|

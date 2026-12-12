@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     CaptureControlResult next = CaptureControlResult::Accepted;
     QString nextMessage;
     QJsonObject nextSettings;
-    int stateReads = 0, presetReads = 0, metricReads = 0, settingReads = 0;
+    int stateReads = 0, presetReads = 0, metricReads = 0, settingReads = 0, optionReads = 0;
     PlaybackServer server([](const QString&) {});
     if (!server.listen(0)) return 1;
     server.setCommandHandlers([&](const ControlCommand& command) {
@@ -38,7 +38,8 @@ int main(int argc, char** argv) {
        [&] { ++presetReads; return QJsonObject{{"current", "A"}, {"mode", "list"},
                                                 {"items", QJsonArray{QJsonObject{{"index", 0}, {"name", "A"}}}}}; },
        [&] { ++metricReads; return QJsonObject{{"running", false}, {"gpu", QJsonValue()}}; },
-       [&] { ++settingReads; return QJsonObject{{"contentRate", 6}}; });
+       [&] { ++settingReads; return QJsonObject{{"contentRate", 6}}; },
+       [&] { ++optionReads; return QJsonObject{{"items", QJsonArray{QJsonObject{{"name", "smartSr"}, {"value", false}}}}}; });
 
     const QByteArray host = "127.0.0.1:" + QByteArray::number(server.serverPort());
     const auto request = [&](const QByteArray& bytes) {
@@ -298,6 +299,28 @@ int main(int argc, char** argv) {
     check(status(call("GET", "/control/settings", "{}"), 400), "settings take no body");
     check(status(call("POST", "/control/settings"), 404), "settings are read-only");
 
+    // Every other setting goes through one route.
+    reply = call("GET", "/control/options");
+    check(status(reply, 200) && optionReads == 1 && reply.contains(R"("name":"smartSr")"), "options reply");
+    check(status(call("GET", "/control/options", "{}"), 400) && status(call("POST", "/control/options"), 404), "options are read-only");
+    for (const auto& [body, value] : QList<std::pair<QByteArray, QJsonValue>>{{R"({"name":"smartSr","value":true})", true},
+                                                                              {R"({"name":"color.texture","value":-12.5})", -12.5},
+                                                                              {R"({"name":"audioOutput","value":""})", QString()}}) {
+        commands.clear();
+        reply = call("POST", "/control/option", body);
+        check(status(reply, 202) && commands.size() == 1 && commands[0].action == ControlAction::OptionSet && commands[0].option == value &&
+                  body.contains(commands[0].name.toUtf8()), ("option " + body).constData());
+    }
+    commands.clear();
+    for (const QByteArray body : {R"({"name":"smartSr"})", R"({"value":true})", R"({"name":"","value":true})", R"({"name":7,"value":true})",
+                                  R"({"name":"smartSr","value":null})", R"({"name":"smartSr","value":[1]})", R"({"name":"smartSr","value":{}})",
+                                  R"({"name":"smartSr","value":NaN})", R"({"name":"smartSr","value":1e999})", R"({"name":"smartSr","value":true,"x":1})",
+                                  R"({"name":"a\u0000","value":1})"})
+        check(status(call("POST", "/control/option", body), 400) && commands.isEmpty(), ("schema rejects option " + body).constData());
+    check(status(call("POST", "/control/capture/reconnect"), 202) && commands.size() == 1 && commands[0].action == ControlAction::CaptureReconnect,
+          "capture reconnect");
+    check(status(call("POST", "/control/capture/reconnect", R"({"x":1})"), 400), "capture reconnect takes no parameters");
+
     // Writes: one every 300 ms, one in flight.
     {
         commands.clear();
@@ -363,6 +386,7 @@ int main(int argc, char** argv) {
     check(status(legacyCall("GET", "/control/presets"), 404), "capture-only handler: presets 404");
     check(status(legacyCall("GET", "/control/metrics"), 404), "capture-only handler: metrics 404");
     check(status(legacyCall("GET", "/control/settings"), 404), "capture-only handler: settings 404");
+    check(status(legacyCall("GET", "/control/options"), 404), "capture-only handler: options 404");
     check(status(legacyCall("POST", "/control/fg/quality"), 404) && legacyCalls == 0, "capture-only handler: detail routes 404");
     check(status(legacyCall("POST", "/control/screenshot"), 202) && legacyCalls == 1, "capture-only handler: capture routes work");
 

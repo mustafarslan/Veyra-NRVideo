@@ -1676,6 +1676,7 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
     src/ui/bridge/View.cpp
     src/ui/bridge/Hotkeys.cpp
     src/ui/bridge/LocalControl.cpp
+    src/ui/bridge/LocalControlOptions.cpp
     # Custom (Chrome bridge): local HTTP endpoint the browser extension posts to.
     src/ui/bridge/PlaybackServer.cpp
     include/veyra/ui/PlaybackServer.h

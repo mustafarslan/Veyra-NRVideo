@@ -18,6 +18,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSet>
 #include <QSignalSpy>
 #include <QTcpSocket>
 #include <QTimer>
@@ -426,6 +427,77 @@ struct LocalControlBridgeTest {
         setNr(bridge, nr, "intensity", 1); setNr(bridge, nr, "tone", 1); setNr(bridge, nr, "structure", 1);
     }
 
+    static void options(QmlPlayerBridge& bridge) {
+        const auto items = [&] { return bridge.localControlOptions().value("items").toArray(); };
+        const auto option = [&](const char* name) { return listed(items(), "name", QString::fromLatin1(name)); };
+        const auto value = [&](const char* name) { return option(name).value("value"); };
+        const auto set = [&](const char* name, const QJsonValue& to) {
+            ControlCommand c;
+            c.action = ControlAction::OptionSet; c.name = QString::fromLatin1(name); c.option = to;
+            return bridge.dispatchControlCommand(c);
+        };
+        bool shape = items().size() > 70;
+        QStringList names, groups;
+        for (const auto& v : items()) {
+            const auto item = v.toObject();
+            const auto type = item.value("type").toString();
+            const auto now = item.value("value");
+            names << item.value("name").toString(); groups << item.value("group").toString();
+            const bool ok = (type == "bool" && now.isBool()) || ((type == "int" || type == "number") && now.isDouble()) || (type == "string" && now.isString());
+            if (!ok) std::printf("  option %s has type %s\n", qPrintable(names.last()), qPrintable(type));
+            shape &= ok && item.value("reconnect").isBool() && (type != "string" || item.value("choices").isArray());
+        }
+        check(shape && names.size() == QSet<QString>(names.begin(), names.end()).size(), "each option is listed once with a value of its type");
+        for (const auto* group : {"sharpness", "sr", "nr", "fg", "color", "hdr", "audio", "display", "capture"})
+            check(groups.contains(QLatin1String(group)), "every group of settings has options");
+
+        // Every bool and number option goes to another value and back, or is refused and stays.
+        int accepted = 0;
+        for (const auto& v : items()) {
+            const auto item = v.toObject();
+            const auto name = item.value("name").toString().toLatin1();
+            const auto type = item.value("type").toString();
+            if (type == "string" || item.contains("choices")) continue;
+            const auto before = value(name);  // not from the list: an option before this one may have moved it
+            const double low = item.value("min").toDouble(), high = item.value("max").toDouble();
+            const QJsonValue other = type == "bool" ? QJsonValue(!before.toBool()) : QJsonValue(before.toDouble() == high ? low : high);
+            const auto reply = set(name, other);
+            const bool honest = reply.result == R::Accepted ? value(name) == reply.settings.value(QLatin1String(name)) && value(name) != before
+                                                            : reply.result == R::Refused && !reply.message.isEmpty() && value(name) == before;
+            check(honest, ("option " + name + " changes or says why not").constData());
+            accepted += reply.result == R::Accepted;
+            if (reply.result == R::Accepted) set(name, before);
+            check(value(name) == before, ("option " + name + " goes back").constData());
+            if (type != "bool") {
+                check(set(name, high + 1).result == R::Invalid && set(name, low - 1).result == R::Invalid && value(name) == before,
+                      ("option " + name + " has limits").constData());
+                check(set(name, true).result == R::Invalid, ("option " + name + " takes only a number").constData());
+            } else {
+                check(set(name, 1).result == R::Invalid, ("option " + name + " takes only true or false").constData());
+            }
+            check(set(name, before).result == R::Unchanged, ("option " + name + " unchanged").constData());
+        }
+        std::printf("  options changed and put back: %d\n", accepted);
+        check(accepted > 45, "most options can be changed here");
+        check(set("displaySync", 0.5).result == R::Invalid, "a whole-number option refuses a fraction");
+        check(set("audioOutput", "no such device").result == R::Invalid && value("audioOutput").toString().isEmpty(), "only a listed choice is accepted");
+        for (const auto* name : {"remotePlayPin", "captureDeviceId", "objectName", "currentPage", "color.nothing", "exportHevc"})
+            check(option(name).isEmpty() && set(name, "x").result == R::Invalid, "what is not listed cannot be set");
+        check(run(bridge, ControlAction::CaptureReconnect).result == R::Refused, "no capture source: nothing to reconnect");
+
+        // Smart SR runs with a standard RTX Video SR level only.
+        const auto before = bridge.settings();
+        auto s = before;
+        s.videoSrQuality = 14;
+        check(state(bridge).commit(s), "a deblur level is set");
+        auto reply = set("smartSr", true);
+        check(reply.result == R::Refused && !reply.message.isEmpty() && !bridge.smartSr(), "Smart SR is refused with another SR level, with the reason");
+        s = bridge.settings();
+        s.videoSrQuality = 4;
+        check(state(bridge).commit(s) && set("smartSr", true).result == R::Accepted && bridge.smartSr(), "Smart SR switches on with a standard level");
+        check(state(bridge).commit(before), "the SR level is put back");
+    }
+
     static bool hasPreset(QmlPlayerBridge& bridge, const QString& name) {
         for (const auto& entry : state(bridge).facade.presets().entries())
             if (QString::fromStdWString(entry.name) == name) return true;
@@ -679,6 +751,7 @@ int main(int argc, char** argv) {
         T::settingsShape(bridge);
         T::backends(bridge);
         T::details(bridge);
+        T::options(bridge);
         T::overHttp(bridge, server);
         T::backups(bridge);
         T::controlFile(bridge, server, profile);

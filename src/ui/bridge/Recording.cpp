@@ -157,7 +157,8 @@ void QmlPlayerBridge::attachLocalCaptureControl(PlaybackServer& server) {
     }, [bridge] { return bridge ? bridge->localCaptureControlState() : QJsonObject{}; },
        [bridge] { return bridge ? bridge->localControlPresets() : QJsonObject{}; },
        [bridge] { return bridge ? bridge->localControlMetrics() : QJsonObject{}; },
-       [bridge] { return bridge ? bridge->localControlSettings() : QJsonObject{}; });
+       [bridge] { return bridge ? bridge->localControlSettings() : QJsonObject{}; },
+       [bridge] { return bridge ? bridge->localControlOptions() : QJsonObject{}; });
     connect(&server, &PlaybackServer::controlChanged, this, &QmlPlayerBridge::localCaptureControlChanged);
     connect(&server, &PlaybackServer::controlChanged, this, &QmlPlayerBridge::syncLocalControlFile);
     // A control.json left by a run that crashed holds a dead token: remove it.
